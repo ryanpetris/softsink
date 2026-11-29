@@ -11,7 +11,7 @@ mod settings;
 mod ui;
 
 use std::error::Error;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,7 +42,6 @@ struct App {
     audio: audio::Audio,
     inbox: Arc<Mutex<Inbox>>,
     controls: Option<Ui>,
-    inhibition: Sender<bool>,
     clipboard: Option<clipboard::Clipboard>,
     modifiers: ModifiersState,
     renderer: Option<(Renderer, Ui)>,
@@ -93,9 +92,7 @@ impl ApplicationHandler<Event> for App {
         };
         match event {
             Event::Frame => renderer.window.request_redraw(),
-            Event::Stopped => {
-                let _ = self.inhibition.send(false);
-            }
+            Event::Stopped => ui.stopped(),
             Event::ModeFailed(source, mode) => ui.forget_mode(&source, mode),
             Event::Encoded(png) => {
                 if let Some(clipboard) = &mut self.clipboard
@@ -107,9 +104,7 @@ impl ApplicationHandler<Event> for App {
             Event::Status(status) => {
                 self.audio
                     .select(status.device.as_ref().map(|source| source.path.as_path()));
-                if status.mode.is_some() {
-                    let _ = self.inhibition.send(true);
-                } else {
+                if status.mode.is_none() {
                     renderer.clear_video();
                 }
                 ui.set_status(status);
@@ -290,8 +285,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut app = App {
         audio,
         inbox,
-        controls: Some(Ui::new(commands, scan, settings, save)),
-        inhibition,
+        controls: Some(Ui::new(commands, scan, settings, save, inhibition)),
         clipboard,
         modifiers: ModifiersState::empty(),
         renderer: None,

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use egui::containers::menu::{MenuButton, MenuConfig, SubMenuButton};
 use egui::{
     Align, Align2, Button, Color32, CornerRadius, CursorIcon, Event, FontData, FontDefinitions,
-    FontFamily, FontId, Frame, Id, Margin, Order, PointerButton, Popup, Rect, RichText, Sense,
-    Shadow, Slider, Stroke, TextStyle, pos2, vec2,
+    FontFamily, FontId, Frame, Id, Margin, Order, PointerButton, Popup, PopupCloseBehavior, Rect,
+    RichText, Sense, Shadow, Slider, Stroke, TextStyle, pos2, vec2,
 };
 use egui_wgpu::ScreenDescriptor;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -76,6 +76,10 @@ pub struct Ui {
     commands: Sender<Command>,
     scan: SyncSender<()>,
     save: Sender<Settings>,
+    inhibition: Sender<bool>,
+    /// Whether a capture mode is streaming. Screen blanking is inhibited while
+    /// this and `settings.inhibit` are both set.
+    streaming: bool,
     source_menu_open: bool,
     panel: bool,
     last_activity: Instant,
@@ -94,6 +98,7 @@ impl Ui {
         scan: SyncSender<()>,
         settings: Settings,
         save: Sender<Settings>,
+        inhibition: Sender<bool>,
     ) -> Self {
         Self {
             status: Status::default(),
@@ -110,6 +115,8 @@ impl Ui {
             commands,
             scan,
             save,
+            inhibition,
+            streaming: false,
             source_menu_open: false,
             panel: false,
             last_activity: Instant::now(),
@@ -137,7 +144,22 @@ impl Ui {
             self.view = View::default();
         }
         self.no_signal = status.device.is_none();
+        if status.mode.is_some() {
+            self.streaming = true;
+            self.update_inhibition();
+        }
         self.status = status;
+    }
+
+    pub fn stopped(&mut self) {
+        self.streaming = false;
+        self.update_inhibition();
+    }
+
+    fn update_inhibition(&self) {
+        let _ = self
+            .inhibition
+            .send(self.streaming && self.settings.inhibit);
     }
 
     pub fn forget_mode(&mut self, source: &str, mode: Mode) {
@@ -457,9 +479,15 @@ impl Ui {
                         self.orientations(ui);
                     });
                 });
-                if icon_button(ui, icon::CHART_LINE, self.settings.stats).clicked() {
-                    self.toggle_stats();
-                }
+                // The options menu stays open so several options can change in one visit.
+                let config =
+                    MenuConfig::find(ui).close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+                MenuButton::from_button(glyph_button(icon::GEAR_SIX, false))
+                    .config(config)
+                    .ui(ui, |ui| {
+                        ui.set_min_width(MENU_WIDTH);
+                        self.options(ui);
+                    });
                 let readings = audio.readings();
                 if readings.available || readings.unavailable {
                     ui.add_space(8.0);
@@ -560,13 +588,8 @@ impl Ui {
                             });
                             ui.add_space(8.0);
                         }
-                        ui.separator();
-                        if ui
-                            .add(Button::selectable(self.settings.stats, "Stats"))
-                            .clicked()
-                        {
-                            self.toggle_stats();
-                        }
+                        section(ui, "Options");
+                        self.options(ui);
                     });
                 });
             })
@@ -615,9 +638,25 @@ impl Ui {
         }
     }
 
-    fn toggle_stats(&mut self) {
-        self.settings.stats = !self.settings.stats;
-        self.save_settings();
+    fn options(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .add(Button::selectable(self.settings.stats, "Show stats"))
+            .clicked()
+        {
+            self.settings.stats = !self.settings.stats;
+            self.save_settings();
+        }
+        if ui
+            .add(Button::selectable(
+                self.settings.inhibit,
+                "Keep screen awake",
+            ))
+            .clicked()
+        {
+            self.settings.inhibit = !self.settings.inhibit;
+            self.save_settings();
+            self.update_inhibition();
+        }
     }
 
     /// Shows the mute button and a volume slider up to `width` wide, or both
@@ -1387,7 +1426,8 @@ mod tests {
         let (commands, _) = std::sync::mpsc::channel();
         let (scan, _) = std::sync::mpsc::sync_channel(1);
         let (save, _) = std::sync::mpsc::channel();
-        let mut ui = Ui::new(commands, scan, Settings::default(), save);
+        let (inhibition, _) = std::sync::mpsc::channel();
+        let mut ui = Ui::new(commands, scan, Settings::default(), save, inhibition);
         let device = Source {
             path: "capture".into(),
             name: "Capture".into(),
@@ -1434,5 +1474,36 @@ mod tests {
             ..active
         });
         assert_eq!(ui.view, View::default());
+    }
+
+    #[test]
+    fn screen_blanking_is_inhibited_while_streaming_with_the_option_on() {
+        let (commands, _) = std::sync::mpsc::channel();
+        let (scan, _) = std::sync::mpsc::sync_channel(1);
+        let (save, _) = std::sync::mpsc::channel();
+        let (inhibition, states) = std::sync::mpsc::channel();
+        let mut ui = Ui::new(commands, scan, Settings::default(), save, inhibition);
+        let streaming = Status {
+            mode: Some(Mode {
+                pixel: crate::decode::PixelFormat::Mjpeg,
+                width: 100,
+                height: 100,
+                interval: v4l::Fraction::new(1, 60),
+            }),
+            ..Default::default()
+        };
+
+        ui.set_status(streaming.clone());
+        assert_eq!(states.try_recv(), Ok(true));
+        ui.settings.inhibit = false;
+        ui.update_inhibition();
+        assert_eq!(states.try_recv(), Ok(false));
+        ui.set_status(streaming);
+        assert_eq!(states.try_recv(), Ok(false));
+        ui.settings.inhibit = true;
+        ui.stopped();
+        assert_eq!(states.try_recv(), Ok(false));
+        ui.set_status(Status::default());
+        assert!(states.try_recv().is_err());
     }
 }

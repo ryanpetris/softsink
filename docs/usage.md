@@ -18,8 +18,8 @@ Softsink draws a borderless window with a minimum size of 640x360 logical pixels
 
 Two layouts are available:
 
-- **Framed** (default): Places a fixed header bar above the video with rounded top window corners when unmaximized. The left side holds icon buttons for four menus and a toggle: **Source**, an arrow entering a square; **Mode**, a square wave; **Scale**, a square inside a dashed outline; **Orientation**, a rectangle with rotation arrows; and **Stats**, a line chart. The mute button and volume slider follow when the source has audio. **Mode** and **Orientation** are unavailable while no source is open. The right side holds the copy button, toggles for the immersive layout and fullscreen, and minimize, maximize, and close buttons. Drag the header bar to move the window, or double-click it to maximize or restore the window.
-- **Immersive**: Fills the entire window with video (fullscreen always uses this layout). Moving the pointer reveals a bottom bar with buttons for the side panel, copy, framed layout, fullscreen, and close. The side panel holds **Source**, **Mode**, **Scale**, **Orientation**, **Audio** (when present), and **Stats**. After 2 seconds without pointer activity, the bar and side panel slide away and the cursor hides unless the pointer rests over them or a menu is open. Drag the video to pan when the scaling mode allows it. To move the window, use your compositor's modifier+drag shortcut, such as `Super+drag` on GNOME.
+- **Framed** (default): Places a fixed header bar above the video with rounded top window corners when unmaximized. The left side holds icon buttons for five menus: **Source**, an arrow entering a square; **Mode**, a square wave; **Scale**, a square inside a dashed outline; **Orientation**, a rectangle with rotation arrows; and **Options**, a gear. **Options** stays open while you click its toggles. The mute button and volume slider follow when the source has audio. **Mode** and **Orientation** are unavailable while no source is open. The right side holds the copy button, toggles for the immersive layout and fullscreen, and minimize, maximize, and close buttons. Drag the header bar to move the window, or double-click it to maximize or restore the window.
+- **Immersive**: Fills the entire window with video. Fullscreen always uses this layout. Moving the pointer reveals a bottom bar with buttons for the side panel, copy, framed layout, fullscreen, and close. The side panel holds **Source**, **Mode**, **Scale**, **Orientation**, and **Options**. When the source has audio, an **Audio** section appears above **Options**. After 2 seconds without pointer activity, the bar and side panel slide away and the cursor hides unless the pointer rests over them or a menu is open. Drag the video to pan when the scaling mode allows it. To move the window, use your compositor's modifier+drag shortcut, such as `Super+drag` on GNOME.
 
 The copy button puts the current video frame on the clipboard with its rotation and flips applied. The image keeps the capture resolution, with width and height swapped at 90 and 270 degrees. It excludes the interface, scaling, zoom, pan, and black bars. The button is disabled while there is no video, and shows a check for a second once the image is on the clipboard. In the immersive layout, the check also brings back the bottom bar. You can paste the image while Softsink runs.
 
@@ -64,7 +64,7 @@ Audio passthrough is enabled by default. Softsink finds an audio capture device 
 
 ## Stats Readout
 
-Toggling **Stats** in the header bar or side panel shows an overlay in the top-left corner of the video area while video streams:
+Turn on **Show stats** under **Options** in the header bar or side panel to display an overlay in the top-left corner of the video area while video streams:
 
 - **Stream header**: Active pixel format, resolution, configured frame rate, and measured presentation rate in FPS.
 - **Timing table**: Average (`avg`), 99th percentile (`99%`), and maximum (`max`) times in milliseconds over the last 5 seconds, refreshed once per second:
@@ -77,7 +77,9 @@ Before initial figures arrive, or whenever no frame has been presented for more 
 
 ## Screen Blanking
 
-While video is streaming, Softsink inhibits screen blanking over the session D-Bus via `org.freedesktop.ScreenSaver`, releasing the hold when capture stops or Softsink exits.
+By default, while video streams, Softsink inhibits screen blanking through `org.freedesktop.ScreenSaver` on the session D-Bus. It releases the hold when capture stops, when you turn the option off, or when Softsink exits.
+
+Turn off **Keep screen awake** under **Options** in the header bar or side panel to let the screen blank. The toggle and saved setting always reflect your choice, even when the session D-Bus or a screen saver service is unavailable.
 
 ## Settings
 
@@ -93,5 +95,6 @@ Softsink stores preferences in `$XDG_CONFIG_HOME/softsink/config.toml` when `XDG
 | `window_size` | Logical `[width, height]`, tracked while unmaximized and non-fullscreen and saved on exit |
 | `stats` | Whether the stats readout is enabled |
 | `breakdown` | Whether the latency breakdown is expanded in the stats readout |
+| `inhibit` | Whether Softsink inhibits screen blanking while video streams, `true` by default |
 | `muted` | Audio mute state |
 | `volume` | Audio volume (`0.0` to `1.0`), saved when a slider drag ends |
