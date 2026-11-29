@@ -7,7 +7,12 @@ url=${SOFTSINK_HOMEPAGE:-https://github.com/ryanpetris/softsink}
 license=(MIT)
 depends=('glibc>=2.43' libgcc vulkan-icd-loader vulkan-driver wayland libxkbcommon
          libpipewire alsa-lib hicolor-icon-theme)
-optdepends=('pipewire-audio: audio passthrough' 'wireplumber: ALSA device discovery')
+optdepends=('libx11: X11 display support'
+            'libxcursor: X11 display support'
+            'libxi: X11 display support'
+            'libxkbcommon-x11: X11 display support'
+            'pipewire-audio: audio passthrough'
+            'wireplumber: ALSA device discovery')
 options=(!strip !debug)
 source=("softsink-$pkgver-linux-amd64.tar.gz")
 sha256sums=("${SOFTSINK_ARCHIVE_SHA256:?Supply the release archive checksum}")

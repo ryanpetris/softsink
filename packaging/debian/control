@@ -12,7 +12,8 @@ Architecture: amd64
 Depends: ${misc:Depends}, ${shlibs:Depends}, hicolor-icon-theme, libasound2t64,
  libpipewire-0.3-0t64, libvulkan1, mesa-vulkan-drivers | vulkan-icd,
  libwayland-client0, libxkbcommon0
-Recommends: pipewire, wireplumber
+Recommends: libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon-x11-0,
+ pipewire, wireplumber
 Description: Viewer for UVC capture cards
  Use a Linux computer as a display for another device connected through a UVC
  capture card.
