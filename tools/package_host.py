@@ -29,7 +29,7 @@ def package(binary, output):
             shutil.copyfile(source, root / source)
         shutil.copytree("docs", root / "docs")
         (root / "VERSION").write_text(release + "\n", encoding="ascii")
-        dependency_notices.record(root)
+        dependency_notices.record(root, dependency_notices.LINUX_TARGET)
         files = sorted(path for path in root.rglob("*") if path.is_file())
         (root / "SHA256SUMS").write_text("".join(
             f"{hashlib.sha256(path.read_bytes()).hexdigest()}  ./{path.relative_to(root).as_posix()}\n"

@@ -1,6 +1,5 @@
 use std::error::Error;
 use std::io;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicUsize,
@@ -11,12 +10,15 @@ use std::time::{Duration, Instant};
 
 use audioadapter_buffers::direct::InterleavedSlice;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, Device, ErrorKind, Stream, StreamConfig, SupportedBufferSize};
+use cpal::{BufferSize, Device, ErrorKind, Host, Stream, StreamConfig, SupportedBufferSize};
 use rtrb::RingBuffer;
 use rubato::{
     Adjustable, Async, FixedAsync, Resampler, Resizable, SincInterpolationParameters,
     WindowFunction,
 };
+
+use crate::capture::Source;
+use crate::platform::audio::{has_sound_card, paired_input};
 
 const BUFFER_FRAMES: usize = 256;
 // A larger cushion tolerates more scheduling jitter at the cost of audio latency.
@@ -61,11 +63,11 @@ pub struct Figures {
     pub underruns: u32,
 }
 
-type Request = Option<(PathBuf, Arc<Session>)>;
+type Request = Option<(Source, Arc<Session>)>;
 
 enum Message {
     /// The selected source, with the sender its streams report failures on.
-    Select(Option<(PathBuf, Arc<Session>, Sender<Message>)>),
+    Select(Option<(Source, Arc<Session>, Sender<Message>)>),
     /// A stream of the selected source failed.
     Failed,
 }
@@ -118,8 +120,10 @@ impl Audio {
         }
     }
 
-    pub fn select(&mut self, path: Option<&Path>) {
-        if self.current.as_ref().map(|(path, _)| path.as_path()) == path {
+    pub fn select(&mut self, source: Option<&Source>) {
+        if self.current.as_ref().map(|(source, _)| source.id.as_str())
+            == source.map(|source| source.id.as_str())
+        {
             return;
         }
         if let Some((_, session)) = self.current.take() {
@@ -127,16 +131,16 @@ impl Audio {
         }
         // The lookup runs here rather than on the worker, so readings show
         // whether the source has a sound card as soon as it is selected.
-        self.current = path.map(|path| {
+        self.current = source.map(|source| {
             let session = Session {
-                sound_card: usb_audio_parent(path).is_some().into(),
+                sound_card: has_sound_card(source).into(),
                 ..Session::default()
             };
-            (path.to_owned(), Arc::new(session))
+            (source.clone(), Arc::new(session))
         });
         let selected = self.current.clone();
         let _ = self.requests.send(Message::Select(
-            selected.map(|(path, session)| (path, session, self.requests.clone())),
+            selected.map(|(source, session)| (source, session, self.requests.clone())),
         ));
     }
 }
@@ -194,7 +198,7 @@ fn run(requests: Receiver<Message>, gain: Arc<AtomicU32>) {
             }
             Err(RecvTimeoutError::Disconnected) => return,
         }
-        let Some((path, session, wake)) = &current else {
+        let Some((source, session, wake)) = &current else {
             continue;
         };
         if session.cancelled.load(Relaxed) {
@@ -202,7 +206,7 @@ fn run(requests: Receiver<Message>, gain: Arc<AtomicU32>) {
         }
         // A sound card can register after its video node, so a source
         // without one is looked up again on the next pass.
-        let Some(video) = usb_audio_parent(path) else {
+        let Some(pair) = paired_input(source) else {
             continue;
         };
         session.sound_card.store(true, Relaxed);
@@ -210,7 +214,9 @@ fn run(requests: Receiver<Message>, gain: Arc<AtomicU32>) {
         session.failed.store(false, Relaxed);
         session.underruns.store(0, Relaxed);
         stream_id += 1;
-        match open(video, session, &gain, &reported, wake, stream_id) {
+        let result =
+            pair().and_then(|input| open(input, session, &gain, &reported, wake, stream_id));
+        match result {
             Ok(Some(streams)) => playing = Some((streams, Some(Instant::now()))),
             Ok(None) => session.unavailable.store(true, Relaxed),
             Err(error) => start_failed(session, &reported, error),
@@ -259,16 +265,13 @@ fn stream_error(
 }
 
 fn open(
-    video: PathBuf,
+    (input, host): (Device, Host),
     session: &Arc<Session>,
     gain: &Arc<AtomicU32>,
     reported: &Arc<AtomicBool>,
     wake: &Sender<Message>,
     stream_id: usize,
 ) -> Result<Option<(Stream, Stream)>, Box<dyn Error>> {
-    let Some((input, host)) = paired_input(video)? else {
-        return Err("No matching PipeWire audio input".into());
-    };
     session.available.store(true, Relaxed);
     let output = host
         .default_output_device()
@@ -280,7 +283,7 @@ fn open(
     let input_rate = input_config.sample_rate as usize;
     let base_ratio = f64::from(output_config.sample_rate) / input_rate as f64;
     let target = (input_rate * CUSHION_MS / 1000).max(1);
-    // One second holds the reserve for the largest block PipeWire delivers.
+    // One second holds the reserve for the largest capture block.
     let (mut producer, mut consumer) = RingBuffer::new(input_rate);
     let filter = SincInterpolationParameters::new(96, WindowFunction::BlackmanHarris2);
     let mut resampler = Async::<f32>::new_sinc(
@@ -412,124 +415,6 @@ fn open(
 
 fn ratio_adjustment(fill: usize, target: usize) -> f64 {
     ((1.0 - fill as f64 / target as f64) * 0.002).clamp(-MAX_DRIFT, MAX_DRIFT)
-}
-
-#[cfg(target_os = "linux")]
-fn usb_parent(path: &Path) -> Option<&Path> {
-    path.ancestors()
-        .find(|parent| parent.join("idVendor").is_file())
-}
-
-#[cfg(target_os = "linux")]
-fn usb_audio_parent(path: &Path) -> Option<PathBuf> {
-    use std::fs;
-
-    let video =
-        fs::canonicalize(Path::new("/sys/class/video4linux").join(path.file_name()?)).ok()?;
-    let video = usb_parent(&video)?;
-    fs::read_dir("/sys/class/sound")
-        .ok()?
-        .flatten()
-        .filter(|entry| entry.file_name().as_encoded_bytes().starts_with(b"card"))
-        .filter_map(|entry| fs::canonicalize(entry.path()).ok())
-        .any(|card| usb_parent(&card) == Some(video))
-        .then(|| video.to_owned())
-}
-
-#[cfg(target_os = "linux")]
-fn paired_input(video: PathBuf) -> Result<Option<(Device, cpal::Host)>, Box<dyn Error>> {
-    use std::cell::{Cell, RefCell};
-    use std::fs;
-    use std::rc::Rc;
-
-    use pipewire as pw;
-    use pw::types::ObjectType;
-
-    let host = cpal::host_from_id(cpal::HostId::PipeWire)?;
-    let names = Rc::new(RefCell::new(Vec::<String>::new()));
-    {
-        let mainloop = pw::main_loop::MainLoopRc::new(None)?;
-        let context = pw::context::ContextRc::new(&mainloop, None)?;
-        let core = context.connect_rc(None)?;
-        let registry = core.get_registry_rc()?;
-        let _registry_listener = registry
-            .add_listener_local()
-            .global({
-                let registry = registry.clone();
-                let bindings = RefCell::new(Vec::new());
-                let names = Rc::clone(&names);
-                move |global| {
-                    if global.type_ != ObjectType::Node
-                        || !global.props.is_some_and(|props| {
-                            matches!(
-                                props.get("media.class"),
-                                Some("Audio/Source" | "Audio/Duplex")
-                            )
-                        })
-                    {
-                        return;
-                    }
-                    let Ok(node) = registry.bind::<pw::node::Node, _>(global) else {
-                        return;
-                    };
-                    let video = video.clone();
-                    let names = Rc::clone(&names);
-                    let listener = node
-                        .add_listener_local()
-                        .info(move |info| {
-                            let Some(props) = info.props() else { return };
-                            let Some(card) = props
-                                .get("api.alsa.pcm.card")
-                                .and_then(|card| card.parse::<u32>().ok())
-                            else {
-                                return;
-                            };
-                            let path =
-                                fs::canonicalize(format!("/sys/class/sound/card{card}")).ok();
-                            if path.as_deref().and_then(usb_parent) == Some(video.as_path())
-                                && let Some(name) = props.get("node.name")
-                            {
-                                names.borrow_mut().push(name.to_owned());
-                            }
-                        })
-                        .register();
-                    bindings.borrow_mut().push((listener, node));
-                }
-            })
-            .register();
-
-        // The registry lists nodes first. Their ALSA properties arrive after binding.
-        for _ in 0..2 {
-            let pending = core.sync(0)?;
-            let done = Rc::new(Cell::new(false));
-            let _listener = core
-                .add_listener_local()
-                .done({
-                    let done = Rc::clone(&done);
-                    move |id, seq| {
-                        if id == pw::core::PW_ID_CORE && seq == pending {
-                            done.set(true);
-                        }
-                    }
-                })
-                .register();
-            while !done.get() {
-                if mainloop
-                    .loop_()
-                    .iterate(pw::loop_::Timeout::Finite(Duration::from_secs(1)))
-                    <= 0
-                {
-                    return Err("PipeWire device lookup timed out".into());
-                }
-            }
-        }
-    }
-    let input = host.input_devices()?.find(|device| {
-        device
-            .id()
-            .is_ok_and(|id| names.borrow().iter().any(|name| id.id() == name))
-    });
-    Ok(input.map(|device| (device, host)))
 }
 
 #[cfg(test)]

@@ -6,22 +6,28 @@ import re
 import shutil
 import subprocess
 
-TARGET = "x86_64-unknown-linux-gnu"
+LINUX_TARGET = "x86_64-unknown-linux-gnu"
 
 
-def record(output):
+def record(output, target=LINUX_TARGET):
+    rust = subprocess.check_output(["rustc", "--version", "--verbose"], text=True).strip()
+    host = re.search(r"^host: (\S+)$", rust, re.MULTILINE)[1]
+    # Build scripts and proc macros run on the host, so their dependencies
+    # resolve for the host platform rather than the target.
     metadata = json.loads(subprocess.check_output([
-        "cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", TARGET,
+        "cargo", "metadata", "--locked", "--format-version", "1",
+        "--filter-platform", target, "--filter-platform", host,
     ]))
-    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-    pending, selected = [metadata["resolve"]["root"]], set()
-    while pending:
-        package = pending.pop()
-        if package in selected:
-            continue
-        selected.add(package)
-        pending.extend(dep["pkg"] for dep in nodes[package]["deps"]
-                       if any(kind["kind"] != "dev" for kind in dep["dep_kinds"]))
+    tree = subprocess.check_output([
+        "cargo", "tree", "--locked", "--color", "never", "--target", target, "--edges", "normal,build",
+        "--prefix", "none", "--format", "{p}\t{f}",
+    ], text=True)
+    selected = {}
+    for line in tree.splitlines():
+        package, features = line.removesuffix(" (*)").split("\t", 1)
+        name, version, *_ = package.split()
+        selected.setdefault((name, version.removeprefix("v")), set()).update(
+            filter(None, features.split(",")))
 
     def copy(source, name):
         destination = output / "notices" / name
@@ -34,7 +40,8 @@ def record(output):
     crates = []
     roots = {}
     for package in sorted(metadata["packages"], key=lambda p: (p["name"], p["version"])):
-        if package["id"] not in selected or package["id"] == metadata["resolve"]["root"]:
+        key = (package["name"], package["version"])
+        if key not in selected or package["id"] == metadata["resolve"]["root"]:
             continue
         root = Path(package["manifest_path"]).parent
         roots[package["name"]] = root
@@ -52,15 +59,11 @@ def record(output):
         vcs = root / ".cargo_vcs_info.json"
         crates.append({
             **{key: package[key] for key in ("name", "version", "license", "authors", "repository", "source")},
-            "features": nodes[package["id"]]["features"],
+            "features": sorted(selected[key]),
             "notices": texts,
             "vcs": json.loads(vcs.read_text()) if vcs.is_file() else None,
         })
 
-    jpeg = roots["turbojpeg-sys"] / "libjpeg-turbo"
-    jpeg_version = re.search(r"^set\(VERSION ([\d.]+)\)", (jpeg / "CMakeLists.txt").read_text(),
-                             re.MULTILINE)[1]
-    rust = subprocess.check_output(["rustc", "--version", "--verbose"], text=True).strip()
     sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
     rust_docs = sysroot / "share/doc/rust"
     rust_notices = [copy(path, "rust/" + str(path.relative_to(rust_docs)))
@@ -71,18 +74,24 @@ def record(output):
          "notices": [copy(Path("assets/Inter-LICENSE.txt"), "inter/LICENSE.txt")]},
         {"name": "Phosphor Icons", "license": "MIT", "version": "2.1",
          "notices": [copy(Path("assets/Phosphor-LICENSE.txt"), "phosphor/LICENSE.txt")]},
-        {"name": "PipeWire SPA headers", "license": "MIT",
-         "notices": [copy(notice_sources / "PipeWire-COPYING.txt", "pipewire-spa/COPYING")]},
-        {"name": "libjpeg-turbo", "version": jpeg_version, "license": "IJG and BSD-3-Clause and Zlib",
-         "notices": [copy(jpeg / name, f"libjpeg-turbo/{name}") for name in ("LICENSE.md", "README.ijg")]},
     ]
-    inventory = {"target": TARGET, "rustc": rust, "crates": crates,
+    if "pipewire" in roots:
+        bundled.append({"name": "PipeWire SPA headers", "license": "MIT",
+                        "notices": [copy(notice_sources / "PipeWire-COPYING.txt", "pipewire-spa/COPYING")]})
+    ijg_attribution = ""
+    if "turbojpeg-sys" in roots:
+        jpeg = roots["turbojpeg-sys"] / "libjpeg-turbo"
+        jpeg_version = re.search(r"^set\(VERSION ([\d.]+)\)", (jpeg / "CMakeLists.txt").read_text(),
+                                 re.MULTILINE)[1]
+        bundled.append({"name": "libjpeg-turbo", "version": jpeg_version, "license": "IJG and BSD-3-Clause and Zlib",
+                        "notices": [copy(jpeg / name, f"libjpeg-turbo/{name}") for name in ("LICENSE.md", "README.ijg")]})
+        ijg_attribution = "\nThis software is based in part on the work of the Independent JPEG Group.\n"
+    inventory = {"target": target, "rustc": rust, "crates": crates,
                  "bundled": bundled, "rust_notices": rust_notices}
     (output / "dependencies.json").write_text(json.dumps(inventory, indent=2) + "\n")
     (output / "DEPENDENCIES.md").write_text(
         "# Dependency inventory\n\n"
         "`dependencies.json` lists the selected Rust dependencies, including build dependencies, "
         "and the fonts and native code bundled in the executable. "
-        "`notices/` contains the available license and notice files.\n\n"
-        "This software is based in part on the work of the Independent JPEG Group.\n"
+        "`notices/` contains the available license and notice files.\n" + ijg_attribution
     )

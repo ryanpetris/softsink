@@ -15,13 +15,13 @@ Review third-party notices whenever you change any of the following:
 - `turbojpeg` or `turbojpeg-sys` (which bundles `libjpeg-turbo`).
 - `RUSTUP_TOOLCHAIN` in `docker/host.Dockerfile`.
 
-`tools/dependency_notices.py` resolves the `x86_64-unknown-linux-gnu` target graph and skips dev-only dependencies.
+`dependency_notices.record(output, target=LINUX_TARGET)` in `tools/dependency_notices.py` takes a target triple, defaulting to `LINUX_TARGET` (`x86_64-unknown-linux-gnu`), which `tools/package_host.py` passes explicitly for Linux packages. It selects built crates and their features with `cargo tree` for that target, reads package details from `cargo metadata`, and skips the root package and dev-only dependencies.
 
 ### Finding missing notices
 
-`tools/dependency_notices.py` runs `cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu` and copies regular files in each crate root whose uppercase name starts with `LICENSE`, `LICENCE`, `COPYING`, `NOTICE`, or `UNLICENSE`, plus `license_file` if set. Crates shipping none of those fall back to `packaging/notices/crates/<project>/`.
+`tools/dependency_notices.py` selects crates and per-crate features with `cargo tree --locked --color never --target <triple> --edges normal,build`, reads package details (`license`, `authors`, `repository`, `source`, and the crate root for notice files and `.cargo_vcs_info.json`) from `cargo metadata --locked --format-version 1 --filter-platform <triple> --filter-platform <host>`, where the host platform covers dependencies of build scripts and proc macros, and copies regular files in each crate root whose uppercase name starts with `LICENSE`, `LICENCE`, `COPYING`, `NOTICE`, or `UNLICENSE`, plus `license_file` if set. Crates shipping none of those fall back to `packaging/notices/crates/<project>/`.
 
-Find missing crate notices either by running `just check-package-host-tar` (fails with `Missing dependency notice: <name> <version>`) or with a fast host check after `cargo fetch --locked --target x86_64-unknown-linux-gnu`:
+Find missing crate notices either by running `just check-package-host-tar` (fails with `Missing dependency notice: <name> <version>`) or with a fast host check after `cargo fetch --locked --target x86_64-unknown-linux-gnu` (using the default `LINUX_TARGET`):
 
 ```sh
 python3 -c '
@@ -39,7 +39,9 @@ with tempfile.TemporaryDirectory() as tmp:
 '
 ```
 
-`tools/check_linux_package.py` only fails when a crate has no notices at all; it does not warn when a fallback crate updates, leaves the graph, or starts shipping its own license file. On every `Cargo.lock` change, audit every directory under `packaging/notices/crates/` against the selected crates and their Cargo cache roots.
+To check another target, run `cargo fetch --locked --target <triple>` first and call `dependency_notices.record(out, "<triple>")`.
+
+`tools/check_linux_package.py` only fails when a crate has no notices at all; it does not warn when a fallback crate updates, leaves the graph, or starts shipping its own license file. On every `Cargo.lock` change, audit every directory under `packaging/notices/crates/` against the selected crates of every packaged target and their Cargo cache roots.
 
 ### Adding, updating, and removing crate fallbacks
 
@@ -55,7 +57,7 @@ When a crate leaves the graph or starts shipping its own license file, delete it
 
 ### Bundled components and Rust notices
 
-`tools/dependency_notices.py` records four bundled non-Rust components and `tools/check_linux_package.py` requires that exact set. Update both scripts if you add, rename, or remove a component.
+`tools/dependency_notices.py` always records `Inter` and `Phosphor Icons`, and conditionally records `PipeWire SPA headers` (when `pipewire` is in the target's selected graph) and `libjpeg-turbo` (along with the IJG attribution sentence in `DEPENDENCIES.md`, when `turbojpeg-sys` is in the target's selected graph). Linux packages require all four components, and `tools/check_linux_package.py` checks that exact set. Update both scripts if you add, rename, or remove a component.
 
 | Component | Source and files to check on update |
 | --- | --- |

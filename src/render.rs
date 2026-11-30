@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
 use std::error::Error;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,9 +12,10 @@ use winit::event::WindowEvent;
 use winit::window::Window;
 
 use crate::audio::{Audio, Figures};
-use crate::capture::{Frame, Inbox, Mode, monotonic_now};
+use crate::capture::{Frame, Inbox, Mode};
 use crate::decode::{Color, Layout, LayoutKind};
 use crate::orientation::Orientation;
+use crate::platform::{self, Shell, monotonic_now};
 use crate::scale;
 use crate::ui::{Ui, video_area};
 
@@ -63,6 +66,48 @@ pub struct Snapshot {
     /// Bytes per row in `buffer`, padded to the copy alignment.
     pub stride: u32,
     pub bgra: bool,
+}
+
+impl Snapshot {
+    pub fn encode_png(self, stop: &AtomicBool) -> Result<Vec<u8>, Box<dyn Error>> {
+        let slice = self.buffer.slice(..);
+        let (mapped, map_result) = mpsc::channel();
+        slice.map_async(MapMode::Read, move |result| {
+            let _ = mapped.send(result);
+        });
+        // Polls without waiting, since a waiting poll holds the device lock that
+        // presenting a frame needs.
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err("clipboard is closed".into());
+            }
+            self.device.poll(PollType::Poll)?;
+            if let Ok(result) = map_result.try_recv() {
+                result?;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let row = self.width as usize * 4;
+        let mut bytes = Vec::with_capacity(row * self.height as usize);
+        for line in slice.get_mapped_range()?.chunks(self.stride as usize) {
+            bytes.extend_from_slice(&line[..row]);
+        }
+        if self.bgra {
+            for pixel in bytes.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+        }
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, self.width, self.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fastest);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&bytes)?;
+        writer.finish()?;
+        Ok(png)
+    }
 }
 
 /// How far back the statistics reach.
@@ -231,15 +276,18 @@ impl Renderer {
                 )
             })
             .ok_or("Surface does not support Bgra8Unorm or Rgba8Unorm")?;
-        if !caps.present_modes.contains(&PresentMode::Mailbox) {
-            return Err("Surface does not support mailbox presentation".into());
+        if !caps.present_modes.contains(&platform::PRESENT_MODE) {
+            let mode = format!("{:?}", platform::PRESENT_MODE).to_lowercase();
+            return Err(format!("Surface does not support {mode} presentation").into());
         }
         if !caps.alpha_modes.contains(&CompositeAlphaMode::Opaque) {
             return Err("Surface does not support opaque alpha".into());
         }
-        if !caps
-            .alpha_modes
-            .contains(&CompositeAlphaMode::PreMultiplied)
+        // Only a window with a frame of its own rounds its corners.
+        if platform::SHELL == Shell::Custom
+            && !caps
+                .alpha_modes
+                .contains(&CompositeAlphaMode::PreMultiplied)
         {
             return Err("Surface does not support pre-multiplied alpha".into());
         }
@@ -249,7 +297,7 @@ impl Renderer {
             color_space: SurfaceColorSpace::Auto,
             width: size.width,
             height: size.height,
-            present_mode: PresentMode::Mailbox,
+            present_mode: platform::PRESENT_MODE,
             desired_maximum_frame_latency: 1,
             alpha_mode: CompositeAlphaMode::Opaque,
             view_formats: vec![],

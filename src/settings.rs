@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
-use std::{env, fs};
 
 use serde::{Deserialize, Serialize};
 
@@ -52,14 +52,6 @@ impl Default for Settings {
     }
 }
 
-pub fn path() -> Option<PathBuf> {
-    env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .map(|base| base.join("softsink/config.toml"))
-}
-
 impl Settings {
     pub fn load(path: Option<&Path>) -> Self {
         path.and_then(|path| fs::read_to_string(path).ok())
@@ -94,6 +86,25 @@ pub fn save_changes(path: Option<PathBuf>, changes: Receiver<Settings>) {
 mod tests {
     use super::*;
     use crate::orientation::Rotation;
+
+    #[test]
+    fn saved_modes_keep_the_interval_table() {
+        let data = "
+            [modes.'Capture A']
+            pixel = 'mjpeg'
+            width = 1920
+            height = 1080
+            interval = { numerator = 1001, denominator = 60000 }
+        ";
+        let settings: Settings = toml::from_str(data).unwrap();
+        let interval = settings.modes["Capture A"].interval;
+        assert_eq!((interval.numerator, interval.denominator), (1001, 60000));
+
+        let original: toml::Table = toml::from_str(data).unwrap();
+        let saved: toml::Table =
+            toml::from_str(&toml::to_string_pretty(&settings).unwrap()).unwrap();
+        assert_eq!(saved["modes"], original["modes"]);
+    }
 
     #[test]
     fn orientations_round_trip_without_a_default_device_entry() {

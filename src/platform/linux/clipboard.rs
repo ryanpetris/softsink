@@ -2,10 +2,9 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use smithay_client_toolkit::data_device_manager::WritePipe;
 use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle, PostAction, channel};
@@ -21,7 +20,6 @@ use smithay_client_toolkit::reexports::client::protocol::{
 use smithay_client_toolkit::reexports::client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
 };
-use wgpu::{MapMode, PollType};
 use winit::event_loop::{EventLoopProxy, OwnedDisplayHandle};
 use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 
@@ -384,7 +382,7 @@ fn work(
             return;
         }
         match event {
-            channel::Event::Msg(Job::Copy(snapshot)) => match encode(snapshot, stop) {
+            channel::Event::Msg(Job::Copy(snapshot)) => match snapshot.encode_png(stop) {
                 Ok(png) => {
                     let _ = proxy.send_event(Event::Encoded(png));
                 }
@@ -427,44 +425,4 @@ fn write_pipe(handle: &LoopHandle<'_, ()>, pipe: WritePipe, png: Arc<Vec<u8>>) {
             _ => PostAction::Remove,
         }
     });
-}
-
-fn encode(snapshot: Snapshot, stop: &AtomicBool) -> Result<Vec<u8>, Box<dyn Error>> {
-    let slice = snapshot.buffer.slice(..);
-    let (mapped, map_result) = mpsc::channel();
-    slice.map_async(MapMode::Read, move |result| {
-        let _ = mapped.send(result);
-    });
-    // Polls without waiting, since a waiting poll holds the device lock that
-    // presenting a frame needs.
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            return Err("clipboard is closed".into());
-        }
-        snapshot.device.poll(PollType::Poll)?;
-        if let Ok(result) = map_result.try_recv() {
-            result?;
-            break;
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
-    let row = snapshot.width as usize * 4;
-    let mut bytes = Vec::with_capacity(row * snapshot.height as usize);
-    for line in slice.get_mapped_range()?.chunks(snapshot.stride as usize) {
-        bytes.extend_from_slice(&line[..row]);
-    }
-    if snapshot.bgra {
-        for pixel in bytes.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
-    }
-    let mut png = Vec::new();
-    let mut encoder = png::Encoder::new(&mut png, snapshot.width, snapshot.height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_compression(png::Compression::Fastest);
-    let mut writer = encoder.write_header()?;
-    writer.write_image_data(&bytes)?;
-    writer.finish()?;
-    Ok(png)
 }

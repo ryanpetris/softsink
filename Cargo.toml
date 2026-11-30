@@ -4,25 +4,36 @@ version = "0.0.0"
 edition = "2024"
 license = "MIT"
 
+[lib]
+path = "src/lib.rs"
+
 [dependencies]
 audioadapter-buffers = "5.1"
-cpal = { version = "0.18", features = ["pipewire"] }
+cpal = "0.18"
 egui = "0.37"
 egui-wgpu = { version = "0.37", default-features = false }
-egui-winit = { version = "0.37", default-features = false, features = ["wayland", "x11"] }
-libc = "0.2"
+egui-winit = { version = "0.37", default-features = false }
 png = "0.18"
 pollster = "1"
 rtrb = "0.4"
 rubato = { version = "5.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
-smithay-client-toolkit = { version = "0.19.2", default-features = false, features = ["calloop"] }
 toml = "1.2"
 turbojpeg = "1.5"
-v4l = "0.14"
-wgpu = { version = "30", default-features = false, features = ["std", "vulkan", "wgsl"] }
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
 winit = "0.30.13"
-zbus = "6.5"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "0.18", features = ["pipewire"] }
+egui-winit = { version = "0.37", default-features = false, features = ["wayland", "x11"] }
+libc = "0.2"
 pipewire = "0.10"
+smithay-client-toolkit = { version = "0.19.2", default-features = false, features = ["calloop"] }
+v4l = "0.14"
+zbus = "6.5"
+
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"] }

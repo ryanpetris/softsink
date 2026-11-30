@@ -104,7 +104,7 @@ Each `check-package-*` recipe installs or extracts the built artifact in a fresh
 
 ## Repository Layout
 
-- `src/`: Rust application source and WGSL shaders (`capture`, `decode`, `render`, `scale`, `audio`, `ui`, `settings`, `inhibit`).
+- `src/`: Rust application source and WGSL shaders, with platform-specific code under `src/platform/` (Linux capture, audio, clipboard, and inhibitor in `src/platform/linux/`).
 - `assets/`: Bundled Inter font and license text.
 - `docs/`: Installation, usage, and build documentation.
 - `docker/`: Dockerfiles for host builds and packaging, plus the `just` installer used by the release workflow.

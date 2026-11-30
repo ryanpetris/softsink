@@ -14,9 +14,10 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::window::{Fullscreen, ResizeDirection, Window};
 
 use crate::audio::{Audio, Readings};
-use crate::capture::{Command, Mode, Source, Status, monotonic_now};
+use crate::capture::{Command, Mode, Source, Status};
 use crate::icon;
 use crate::orientation::{Orientation, Rotation};
+use crate::platform::{self, Shell, monotonic_now};
 use crate::render::{STALE, Sample, Stats, WINDOW};
 use crate::scale::{Geometry, Scale, View};
 use crate::settings::{Layout, Settings};
@@ -60,6 +61,7 @@ const SHADOW: Shadow = Shadow {
 };
 
 pub struct Ui {
+    shell: Shell,
     status: Status,
     last_device: Option<Source>,
     last_mode: Option<Mode>,
@@ -69,8 +71,8 @@ pub struct Ui {
     pub view: View,
     video_input: VideoInput,
     pub quit: bool,
-    /// Requests a copy of the frame on screen. Set by the copy button and
-    /// Ctrl+C.
+    /// Requests a copy of the frame on screen. Set by the copy button and the
+    /// copy shortcut.
     pub copy: bool,
     copied_at: Option<Instant>,
     commands: Sender<Command>,
@@ -84,7 +86,8 @@ pub struct Ui {
     panel: bool,
     last_activity: Instant,
     /// The border under the pointer. A press there resizes the window
-    /// instead of reaching the interface.
+    /// instead of reaching the interface. Only a window with a frame of its
+    /// own has one.
     pub edge: Option<ResizeDirection>,
     /// State from the latest pass, read by code that runs between passes.
     over_controls: bool,
@@ -101,6 +104,7 @@ impl Ui {
         inhibition: Sender<bool>,
     ) -> Self {
         Self {
+            shell: platform::SHELL,
             status: Status::default(),
             last_device: None,
             last_mode: None,
@@ -195,14 +199,23 @@ impl Ui {
         }
     }
 
-    fn immersive(&self, window: &Window) -> bool {
-        self.settings.layout == Layout::Immersive || window.fullscreen().is_some()
+    /// Whether the controls float over the video instead of sitting in a
+    /// header above it.
+    fn immersive(&self, fullscreen: bool) -> bool {
+        match self.shell {
+            Shell::Custom => self.settings.layout == Layout::Immersive || fullscreen,
+            Shell::Native => fullscreen,
+            Shell::Mobile => true,
+        }
     }
 
-    /// Whether the window's top corners are rounded. The immersive layout
-    /// keeps them square so no video is clipped.
+    /// Whether the window's top corners are rounded. Only a window with a
+    /// frame of its own rounds them, and the immersive layout keeps them
+    /// square so no video is clipped.
     pub fn rounded_corners(&self, window: &Window) -> bool {
-        !self.immersive(window) && !window.is_maximized()
+        self.shell == Shell::Custom
+            && !self.immersive(window.fullscreen().is_some())
+            && !window.is_maximized()
     }
 
     fn awake(&self) -> bool {
@@ -211,7 +224,7 @@ impl Ui {
 
     /// Whether the next frame draws any interface.
     pub fn visible(&self, window: &Window) -> bool {
-        !self.immersive(window)
+        !self.immersive(window.fullscreen().is_some())
             || self.no_signal
             || self.settings.stats
             || self.shown > 0.0
@@ -220,7 +233,7 @@ impl Ui {
 
     /// Top of the video area in points.
     pub fn video_top(&self, window: &Window) -> f32 {
-        if self.immersive(window) {
+        if self.immersive(window.fullscreen().is_some()) {
             0.0
         } else {
             HEADER_HEIGHT
@@ -244,6 +257,21 @@ impl Ui {
         self.last_activity = Instant::now();
     }
 
+    /// Forgets the pointer and any drag or pinch in progress. Suspending
+    /// drops input that egui has not handled yet, so the release that ends
+    /// them may never arrive.
+    pub fn forget_input(&mut self) {
+        self.video_input = VideoInput::default();
+    }
+
+    /// Records a touch. On the mobile shell, where touch is the main input,
+    /// a tap on the video shows the controls.
+    pub fn touched(&mut self) {
+        if self.shell == Shell::Mobile {
+            self.activity();
+        }
+    }
+
     /// Shows a frame reaching the clipboard on the copy button, revealing
     /// the immersive bar so the check is seen.
     pub fn copied(&mut self) {
@@ -257,7 +285,8 @@ impl Ui {
         self.activity();
         let size = window.inner_size();
         let edge = EDGE * window.scale_factor();
-        let resizable = window.fullscreen().is_none() && !window.is_maximized();
+        let resizable =
+            self.shell == Shell::Custom && window.fullscreen().is_none() && !window.is_maximized();
         let north = position.y < edge;
         let south = position.y >= f64::from(size.height) - edge;
         let west = position.x < edge;
@@ -311,8 +340,9 @@ impl Ui {
             rect.min + vec2(0.0, top_px as f32 / screen.pixels_per_point),
             rect.max,
         );
+        let pinch = self.shell == Shell::Mobile;
         self.video_input
-            .apply(ui, video_rect, geometry, &mut self.view);
+            .apply(ui, video_rect, geometry, &mut self.view, pinch);
         if top == 0.0 {
             self.source_menu_open = false;
             let awake = self.awake();
@@ -383,33 +413,41 @@ impl Ui {
             .resizable(false)
             .frame(frame)
             .show(ui, |ui| {
+                // A window with a frame of its own moves, maximizes, and
+                // closes from its header. Elsewhere the platform's title bar
+                // does that.
+                let custom = self.shell == Shell::Custom;
                 // Sensing clicks as well makes egui wait for pointer movement
                 // before the drag starts, so a press on a header button stays
                 // a click.
                 let sense = Sense::click_and_drag();
-                let drag = ui.interact(ui.max_rect(), Id::unique("header"), sense);
-                if drag.drag_started() && window.drag_window().is_ok() {
+                let drag = custom.then(|| ui.interact(ui.max_rect(), Id::unique("header"), sense));
+                if drag.as_ref().is_some_and(egui::Response::drag_started)
+                    && window.drag_window().is_ok()
+                {
                     ui.ctx().stop_dragging();
                 }
                 // Reserve space for the window buttons so the volume slider
                 // can shrink to the width left by the menus.
                 let controls = ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if close_button(ui).clicked() {
-                        self.quit = true;
+                    if custom {
+                        if close_button(ui).clicked() {
+                            self.quit = true;
+                        }
+                        let maximized = window.is_maximized();
+                        let maximize = if maximized { icon::COPY } else { icon::SQUARE };
+                        if icon_button(ui, maximize, false).clicked() {
+                            window.set_maximized(!maximized);
+                        }
+                        if icon_button(ui, icon::MINUS, false).clicked() {
+                            window.set_minimized(true);
+                        }
+                        ui.add_space(8.0);
                     }
-                    let maximized = window.is_maximized();
-                    let maximize = if maximized { icon::COPY } else { icon::SQUARE };
-                    if icon_button(ui, maximize, false).clicked() {
-                        window.set_maximized(!maximized);
-                    }
-                    if icon_button(ui, icon::MINUS, false).clicked() {
-                        window.set_minimized(true);
-                    }
-                    ui.add_space(8.0);
                     if icon_button(ui, icon::CORNERS_OUT, false).clicked() {
                         toggle_fullscreen(window);
                     }
-                    if icon_button(ui, icon::MONITOR_PLAY, false).clicked() {
+                    if custom && icon_button(ui, icon::MONITOR_PLAY, false).clicked() {
                         self.settings.layout = Layout::Immersive;
                         self.save_settings();
                     }
@@ -432,7 +470,8 @@ impl Ui {
                 let margin = ui
                     .ctx()
                     .options(|options| options.input_options.max_click_dist);
-                if drag.double_clicked()
+                if let Some(drag) = drag
+                    && drag.double_clicked()
                     && drag.interact_pointer_pos().is_some_and(|pos| {
                         controls
                             .inner
@@ -503,10 +542,27 @@ impl Ui {
     /// Shows the button bar centred in the part of the window the panel
     /// leaves uncovered.
     fn bar(&mut self, ctx: &egui::Context, window: &Window, panel: f32, video: bool) -> egui::Rect {
-        let x = -(PANEL_WIDTH + PANEL_MARGIN) * panel / 2.0;
+        let id = Id::unique("bar");
+        let mut x = -(PANEL_WIDTH + PANEL_MARGIN) * panel / 2.0;
+        // A phone leaves too little room beside the panel, so the bar stops
+        // short of the screen's left edge, using its width from the last pass.
+        if self.shell == Shell::Mobile
+            && let Some(bar) = ctx.memory(|memory| memory.area_rect(id))
+        {
+            let edge = (bar.width() - ctx.content_rect().width()) / 2.0 + PANEL_MARGIN;
+            x = x.max(edge.min(0.0));
+        }
         let y = -20.0 + (1.0 - self.shown) * 80.0;
-        egui::Area::new(Id::unique("bar"))
-            .order(Order::Foreground)
+        // On a phone the open panel can reach over the bar, and tapping the
+        // panel would raise it above a bar of the same order, hiding the
+        // button that closes it.
+        let order = if self.shell == Shell::Mobile {
+            Order::Tooltip
+        } else {
+            Order::Foreground
+        };
+        egui::Area::new(id)
+            .order(order)
             .anchor(Align2::CENTER_BOTTOM, vec2(x, y))
             .constrain(false)
             .show(ctx, |ui| {
@@ -519,23 +575,36 @@ impl Ui {
                             }
                         }
                         self.copy_button(ui, video);
-                        if icon_button(ui, icon::APP_WINDOW, false).clicked() {
-                            if self.settings.layout != Layout::Framed {
-                                self.settings.layout = Layout::Framed;
-                                self.save_settings();
+                        match self.shell {
+                            Shell::Custom => {
+                                if icon_button(ui, icon::APP_WINDOW, false).clicked() {
+                                    if self.settings.layout != Layout::Framed {
+                                        self.settings.layout = Layout::Framed;
+                                        self.save_settings();
+                                    }
+                                    window.set_fullscreen(None);
+                                }
+                                let fullscreen = window.fullscreen().is_some();
+                                let glyph = if fullscreen {
+                                    icon::CORNERS_IN
+                                } else {
+                                    icon::CORNERS_OUT
+                                };
+                                if icon_button(ui, glyph, false).clicked() {
+                                    toggle_fullscreen(window);
+                                }
                             }
-                            window.set_fullscreen(None);
+                            // The bar shows only while fullscreen, so leaving
+                            // fullscreen also brings back the header.
+                            Shell::Native => {
+                                if icon_button(ui, icon::CORNERS_IN, false).clicked() {
+                                    window.set_fullscreen(None);
+                                }
+                            }
+                            Shell::Mobile => {}
                         }
-                        let fullscreen = window.fullscreen().is_some();
-                        let glyph = if fullscreen {
-                            icon::CORNERS_IN
-                        } else {
-                            icon::CORNERS_OUT
-                        };
-                        if icon_button(ui, glyph, false).clicked() {
-                            toggle_fullscreen(window);
-                        }
-                        if close_button(ui).clicked() {
+                        // A mobile app closes the way the platform closes apps.
+                        if self.shell != Shell::Mobile && close_button(ui).clicked() {
                             self.quit = true;
                         }
                     });
@@ -857,11 +926,26 @@ pub fn video_area(top: f32, screen: &ScreenDescriptor) -> [u32; 2] {
 struct VideoInput {
     pointer: Option<egui::Pos2>,
     dragging: bool,
+    /// The fingers down, each with whether it landed on uncovered video.
+    touches: Vec<(egui::TouchId, bool)>,
+    /// The two-finger gesture in progress: whether it zooms the video, the
+    /// view when it began, and the factor pinched since.
+    gesture: Option<(bool, View, f64)>,
 }
 
 impl VideoInput {
-    fn apply(&mut self, ui: &egui::Ui, rect: Rect, geometry: Option<Geometry>, view: &mut View) {
-        use egui::MouseWheelUnit;
+    /// Pans and zooms the video from this pass's input. With `pinch`, two
+    /// fingers never pan, and a pinch whose fingers land on the video zooms
+    /// it.
+    fn apply(
+        &mut self,
+        ui: &egui::Ui,
+        rect: Rect,
+        geometry: Option<Geometry>,
+        view: &mut View,
+        pinch: bool,
+    ) {
+        use egui::{MouseWheelUnit, TouchPhase};
 
         let events = ui.input(|input| input.raw.events.clone());
         if events.is_empty() {
@@ -882,9 +966,33 @@ impl VideoInput {
 
         for event in events {
             match event {
+                // Touches arrive in order with the pointer events they
+                // drive, so each pointer event sees the fingers down at that
+                // moment. A pinch starts whenever a second finger lands, and
+                // whether it zooms depends on where its fingers landed, so
+                // controls that appear over them later do not interrupt it.
+                Event::Touch { id, phase, pos, .. } if pinch => match phase {
+                    TouchPhase::Start => {
+                        self.touches.push((id, uncovered(pos)));
+                        if self.touches.len() == 2 {
+                            let video = self.touches.iter().all(|&(_, video)| video);
+                            self.gesture = Some((video, *view, 1.0));
+                        }
+                    }
+                    TouchPhase::End | TouchPhase::Cancel => {
+                        self.touches.retain(|&(touch, _)| touch != id);
+                        if self.touches.len() < 2 {
+                            self.gesture = None;
+                        }
+                    }
+                    TouchPhase::Move => {}
+                },
                 Event::PointerMoved(pos) | Event::PointerButton { pos, .. } => {
+                    // The first finger of a pinch also moves the pointer,
+                    // which would pan the video away from the pinch center.
                     if let Some(previous) = self.pointer.replace(pos)
                         && self.dragging
+                        && self.touches.len() < 2
                         && let Some(geometry) = geometry
                     {
                         geometry.pan(view, physical(pos - previous));
@@ -928,6 +1036,15 @@ impl VideoInput {
                 }
                 _ => {}
             }
+        }
+        let touch = ctx.input(egui::InputState::multi_touch);
+        if let (Some(touch), Some((true, start, total)), Some(geometry)) =
+            (touch, &mut self.gesture, geometry)
+        {
+            let factor = f64::from(touch.zoom_delta);
+            *total *= factor;
+            let anchor = physical(touch.center_pos - rect.min);
+            geometry.pinch(view, factor, *start, *total, anchor);
         }
     }
 }
@@ -1309,6 +1426,7 @@ pub fn theme(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::ModeInterval;
     use egui::{Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase};
 
     #[test]
@@ -1327,7 +1445,7 @@ mod tests {
             };
             let mut scrolled = 0.0;
             ctx.run_ui(raw, |root| {
-                input.apply(root, rect, Some(geometry), &mut view);
+                input.apply(root, rect, Some(geometry), &mut view, false);
                 egui::Area::new(Id::unique("panel"))
                     .fixed_pos(pos2(220.0, 65.0))
                     .order(Order::Foreground)
@@ -1421,6 +1539,242 @@ mod tests {
         );
     }
 
+    fn touch(id: u64, phase: TouchPhase, pos: egui::Pos2) -> Event {
+        Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        }
+    }
+
+    fn press(pos: egui::Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// Runs each pass of events through `VideoInput` over a 300 by 200 point
+    /// video below a 40 point header, and returns the view. From the second
+    /// pass on, controls cover (100, 100) to (180, 140) as if they slid in
+    /// when the first finger touched.
+    fn touch_passes(geometry: Geometry, pinch: bool, passes: Vec<Vec<Event>>) -> View {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(300.0, 240.0));
+        let rect = Rect::from_min_max(pos2(0.0, 40.0), screen.max);
+        let mut view = View::default();
+        let mut input = VideoInput::default();
+        let ctx = egui::Context::default();
+        for (pass, events) in passes.into_iter().enumerate() {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |root| {
+                input.apply(root, rect, Some(geometry), &mut view, pinch);
+                if pass > 0 {
+                    egui::Area::new(Id::unique("bar"))
+                        .fixed_pos(pos2(100.0, 100.0))
+                        .order(Order::Foreground)
+                        .show(root.ctx(), |ui| {
+                            ui.allocate_space(vec2(80.0, 40.0));
+                        });
+                }
+            })
+            .drop_without_applying_deltas();
+        }
+        view
+    }
+
+    /// Touches as egui-winit reports them: the first finger, `id`, also
+    /// drives the pointer, and the second, `id + 1`, lands once controls
+    /// cover the first. egui hit-tests a new area from its second pass.
+    fn land(id: u64, first: egui::Pos2, second: egui::Pos2) -> [Vec<Event>; 4] {
+        [
+            vec![
+                touch(id, TouchPhase::Start, first),
+                Event::PointerMoved(first),
+                press(first, true),
+            ],
+            vec![],
+            vec![],
+            vec![touch(id + 1, TouchPhase::Start, second)],
+        ]
+    }
+
+    /// Moves both fingers of a pinch, the first also moving the pointer.
+    fn spread(ids: [u64; 2], to: [egui::Pos2; 2]) -> Vec<Event> {
+        vec![
+            touch(ids[0], TouchPhase::Move, to[0]),
+            Event::PointerMoved(to[0]),
+            touch(ids[1], TouchPhase::Move, to[1]),
+        ]
+    }
+
+    /// Lifts both fingers, the pointer's first.
+    fn lift(ids: [u64; 2], at: [egui::Pos2; 2]) -> Vec<Event> {
+        vec![
+            touch(ids[0], TouchPhase::End, at[0]),
+            press(at[0], false),
+            Event::PointerGone,
+            touch(ids[1], TouchPhase::End, at[1]),
+        ]
+    }
+
+    #[test]
+    fn pinch_zooms_around_its_center_only_on_the_mobile_shell() {
+        let geometry = Geometry::new(Scale::Fill, [300, 200], [200, 200]).unwrap();
+        let first = pos2(140.0, 120.0);
+        let second = pos2(140.0, 160.0);
+        let pinch = |pinch| {
+            let mut passes = land(0, first, second).to_vec();
+            passes.push(spread([0, 1], [pos2(140.0, 100.0), pos2(140.0, 180.0)]));
+            geometry.place(touch_passes(geometry, pinch, passes))
+        };
+
+        let mut expected = View::default();
+        let center = pos2(140.0, 140.0) - pos2(0.0, 40.0);
+        geometry.pinch(
+            &mut expected,
+            2.0,
+            View::default(),
+            2.0,
+            [center.x, center.y],
+        );
+        assert_ne!(expected, View::default());
+        assert_eq!(pinch(true), geometry.place(expected));
+        let unzoomed = geometry.place(View::default());
+        assert_eq!(pinch(false)[2..], unzoomed[2..]);
+    }
+
+    #[test]
+    fn each_integer_pinch_snaps_from_the_view_it_starts_on() {
+        // The video starts at twice its size, and pinching 1.7 times takes
+        // it to three times. A later 2 times pinch from there takes it to
+        // six times, where carrying on the first pinch would give seven.
+        let geometry = Geometry::new(Scale::Integer, [300, 200], [100, 100]).unwrap();
+        let width = |passes| geometry.place(touch_passes(geometry, true, passes))[2];
+        let far = [pos2(140.0, 106.0), pos2(140.0, 174.0)];
+        let mut first = land(0, pos2(140.0, 120.0), pos2(140.0, 160.0)).to_vec();
+        first.push(spread([0, 1], far));
+        assert_eq!(width(first.clone()), 300.0);
+
+        // The next pinch lands clear of the controls.
+        let mut again = first.clone();
+        again.push(lift([0, 1], far));
+        again.extend(land(2, pos2(40.0, 150.0), pos2(40.0, 190.0)));
+        again.push(spread([2, 3], [pos2(40.0, 130.0), pos2(40.0, 210.0)]));
+        assert_eq!(width(again), 600.0);
+
+        // A finger that lifts and another that lands in the same pass start
+        // a new pinch as well.
+        let mut replaced = first;
+        replaced.push(vec![
+            touch(1, TouchPhase::End, far[1]),
+            touch(4, TouchPhase::Start, pos2(140.0, 146.0)),
+        ]);
+        replaced.push(spread([0, 4], [far[0], pos2(140.0, 186.0)]));
+        assert_eq!(width(replaced), 600.0);
+    }
+
+    #[test]
+    fn a_finger_moved_with_another_lifting_in_the_same_pass_does_not_pan() {
+        let geometry = Geometry::new(Scale::Fill, [300, 200], [200, 200]).unwrap();
+        let first = pos2(140.0, 120.0);
+        let moved = pos2(140.0, 90.0);
+        let mut passes = land(0, first, pos2(140.0, 160.0)).to_vec();
+        passes.push(vec![
+            touch(0, TouchPhase::Move, moved),
+            Event::PointerMoved(moved),
+            touch(1, TouchPhase::End, pos2(140.0, 160.0)),
+        ]);
+        assert_eq!(
+            touch_passes(geometry, true, passes.clone()),
+            View::default()
+        );
+
+        // The finger left down pans again.
+        let next = moved + vec2(0.0, 10.0);
+        passes.push(vec![
+            touch(0, TouchPhase::Move, next),
+            Event::PointerMoved(next),
+        ]);
+        let mut expected = View::default();
+        geometry.pan(&mut expected, [0.0, 10.0]);
+        assert_ne!(expected, View::default());
+        assert_eq!(touch_passes(geometry, true, passes), expected);
+    }
+
+    fn test_ui() -> Ui {
+        let (commands, _) = std::sync::mpsc::channel();
+        let (scan, _) = std::sync::mpsc::sync_channel(1);
+        let (save, _) = std::sync::mpsc::channel();
+        let (inhibition, _) = std::sync::mpsc::channel();
+        Ui::new(commands, scan, Settings::default(), save, inhibition)
+    }
+
+    #[test]
+    fn forgetting_input_keeps_the_view() {
+        let mut ui = test_ui();
+        let geometry = Geometry::new(Scale::Fill, [300, 200], [200, 200]).unwrap();
+        geometry.zoom(&mut ui.view, 1.0, geometry.center());
+        let view = ui.view;
+        ui.video_input = VideoInput {
+            pointer: Some(pos2(10.0, 20.0)),
+            dragging: true,
+            touches: vec![(egui::TouchId(0), true), (egui::TouchId(1), true)],
+            gesture: Some((true, View::default(), 2.0)),
+        };
+        ui.forget_input();
+        assert_eq!(ui.video_input.pointer, None);
+        assert!(!ui.video_input.dragging);
+        assert!(ui.video_input.touches.is_empty());
+        assert_eq!(ui.video_input.gesture, None);
+        assert_eq!(ui.view, view);
+    }
+
+    #[test]
+    fn controls_float_over_the_video_by_shell_layout_and_fullscreen() {
+        let mut ui = test_ui();
+        for (shell, layout, fullscreen, immersive) in [
+            (Shell::Custom, Layout::Framed, false, false),
+            (Shell::Custom, Layout::Immersive, false, true),
+            (Shell::Custom, Layout::Framed, true, true),
+            (Shell::Native, Layout::Framed, false, false),
+            (Shell::Native, Layout::Immersive, false, false),
+            (Shell::Native, Layout::Framed, true, true),
+            (Shell::Mobile, Layout::Framed, false, true),
+        ] {
+            ui.shell = shell;
+            ui.settings.layout = layout;
+            assert_eq!(
+                ui.immersive(fullscreen),
+                immersive,
+                "{shell:?} {layout:?} fullscreen {fullscreen}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_touch_shows_the_controls_only_on_the_mobile_shell() {
+        for (shell, wakes) in [
+            (Shell::Custom, false),
+            (Shell::Native, false),
+            (Shell::Mobile, true),
+        ] {
+            let mut ui = test_ui();
+            ui.shell = shell;
+            ui.last_activity = Instant::now().checked_sub(HIDE_AFTER).unwrap();
+            assert!(!ui.awake());
+            ui.touched();
+            assert_eq!(ui.awake(), wakes, "{shell:?}");
+        }
+    }
+
     #[test]
     fn view_resets_only_when_the_capture_device_or_mode_changes() {
         let (commands, _) = std::sync::mpsc::channel();
@@ -1429,14 +1783,17 @@ mod tests {
         let (inhibition, _) = std::sync::mpsc::channel();
         let mut ui = Ui::new(commands, scan, Settings::default(), save, inhibition);
         let device = Source {
-            path: "capture".into(),
+            id: "capture".into(),
             name: "Capture".into(),
         };
         let mode = Mode {
             pixel: crate::decode::PixelFormat::Mjpeg,
             width: 100,
             height: 100,
-            interval: v4l::Fraction::new(1, 60),
+            interval: ModeInterval {
+                numerator: 1,
+                denominator: 60,
+            },
         };
         let geometry = Geometry::new(Scale::Fill, [100; 2], [100; 2]).unwrap();
         let active = Status {
@@ -1488,7 +1845,10 @@ mod tests {
                 pixel: crate::decode::PixelFormat::Mjpeg,
                 width: 100,
                 height: 100,
-                interval: v4l::Fraction::new(1, 60),
+                interval: ModeInterval {
+                    numerator: 1,
+                    denominator: 60,
+                },
             }),
             ..Default::default()
         };

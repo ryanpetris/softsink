@@ -1,46 +1,27 @@
 use std::collections::BTreeMap;
 use std::io;
-use std::os::fd::RawFd;
-use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use v4l::buffer::Type;
-use v4l::capability::Flags;
-use v4l::frameinterval::FrameIntervalEnum;
-use v4l::framesize::FrameSizeEnum;
-use v4l::v4l_sys::*;
-use v4l::v4l2::{self, vidioc::*};
-use v4l::video::{Capture, capture::Parameters};
-use v4l::{Device, FourCC, Fraction, Memory};
 use winit::event_loop::EventLoopProxy;
 
-use crate::decode::{Color, Layout, PixelFormat, color, decode_jpeg};
+use crate::decode::{Color, Layout, PixelFormat, decode_jpeg};
+use crate::platform::{capture as platform_capture, monotonic_now};
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mode {
     pub pixel: PixelFormat,
     pub width: u32,
     pub height: u32,
-    #[serde(with = "ModeInterval")]
-    pub interval: Fraction,
+    pub interval: ModeInterval,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "Fraction")]
-struct ModeInterval {
-    numerator: u32,
-    denominator: u32,
-}
-
-impl PartialEq for Mode {
-    fn eq(&self, other: &Self) -> bool {
-        (self.pixel, self.width, self.height) == (other.pixel, other.width, other.height)
-            && self.interval.numerator == other.interval.numerator
-            && self.interval.denominator == other.interval.denominator
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeInterval {
+    pub numerator: u32,
+    pub denominator: u32,
 }
 
 impl Mode {
@@ -66,6 +47,11 @@ pub struct Frame {
     pub ready: Duration,
 }
 
+pub struct Captured {
+    pub timestamp: Duration,
+    pub dequeued: Duration,
+}
+
 #[derive(Default)]
 pub struct Inbox {
     pub latest: Option<Frame>,
@@ -74,7 +60,7 @@ pub struct Inbox {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Source {
-    pub path: PathBuf,
+    pub id: String,
     pub name: String,
 }
 
@@ -107,62 +93,15 @@ pub enum Command {
     Sources(Vec<Source>),
 }
 
-fn devices() -> Vec<Source> {
-    let mut nodes = v4l::context::enum_devices();
-    nodes.retain(|node| {
-        node.path()
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_prefix("video"))
-            .is_some_and(|index| index.parse::<usize>().is_ok())
-    });
-    nodes.sort_unstable_by_key(v4l::context::Node::index);
-    nodes
-        .into_iter()
-        .filter_map(|node| {
-            let caps = Device::with_path(node.path()).ok()?.query_caps().ok()?;
-            (caps.driver == "uvcvideo" && caps.capabilities.contains(Flags::VIDEO_CAPTURE)).then(
-                || Source {
-                    path: node.path().to_owned(),
-                    name: caps.card,
-                },
-            )
-        })
-        .collect()
-}
-
 pub fn scan_on_request(requests: Receiver<()>, commands: Sender<Command>) {
     while requests.recv().is_ok() {
-        if commands.send(Command::Sources(devices())).is_err() {
+        if commands
+            .send(Command::Sources(platform_capture::devices()))
+            .is_err()
+        {
             break;
         }
     }
-}
-
-fn modes(device: &Device) -> io::Result<Vec<Mode>> {
-    let mut modes = Vec::new();
-    for format in device.enum_formats()? {
-        let Some(pixel) = PixelFormat::from_fourcc(format.fourcc) else {
-            continue;
-        };
-        for size in device.enum_framesizes(format.fourcc)? {
-            let FrameSizeEnum::Discrete(size) = size.size else {
-                continue;
-            };
-            for interval in device.enum_frameintervals(format.fourcc, size.width, size.height)? {
-                modes.push(Mode {
-                    pixel,
-                    width: size.width,
-                    height: size.height,
-                    interval: match interval.interval {
-                        FrameIntervalEnum::Discrete(interval) => interval,
-                        FrameIntervalEnum::Stepwise(range) => range.min,
-                    },
-                });
-            }
-        }
-    }
-    Ok(modes)
 }
 
 fn choose_mode(modes: impl IntoIterator<Item = Mode>) -> Option<Mode> {
@@ -201,7 +140,7 @@ pub fn run(
     mut picked: BTreeMap<String, Mode>,
 ) {
     let mut status = Status {
-        devices: devices(),
+        devices: platform_capture::devices(),
         ..Default::default()
     };
     let mut preferred = status
@@ -247,7 +186,7 @@ pub fn run(
                 Ok(None) => return,
                 Err(error) => {
                     eprintln!("Capture failed for {}: {error}", source.name);
-                    status.devices = devices();
+                    status.devices = platform_capture::devices();
                     if was_running {
                         failed.clear();
                         preferred = Some(source);
@@ -293,7 +232,7 @@ pub fn run(
             Ok(Command::Mode(source, mode)) => {
                 picked.insert(source.name, mode);
             }
-            Err(RecvTimeoutError::Timeout) => status.devices = devices(),
+            Err(RecvTimeoutError::Timeout) => status.devices = platform_capture::devices(),
             Err(RecvTimeoutError::Disconnected) => return,
         };
     }
@@ -308,68 +247,23 @@ fn stream(
     commands: &Receiver<Command>,
     manual: &mut Option<Mode>,
 ) -> io::Result<Option<Source>> {
-    let device = Device::with_path(&source.path)?;
-    status.modes = modes(&device)?;
+    let device = platform_capture::open(source)?;
+    status.modes = device.modes()?;
     let saved = picked.get(&source.name).copied();
     let requested = requested_mode(&status.modes, saved)
         .ok_or_else(|| io::Error::other("Device has no usable modes"))?;
     *manual = saved.filter(|&saved| saved == requested);
-    let handle = device.handle();
-    let fd = handle.fd();
-    let mut format = v4l2_format {
-        type_: Type::VideoCapture as u32,
-        ..unsafe { std::mem::zeroed() }
-    };
-    format.fmt.pix = v4l2_pix_format {
-        width: requested.width,
-        height: requested.height,
-        pixelformat: requested.pixel.fourcc().into(),
-        ..unsafe { std::mem::zeroed() }
-    };
-    // SAFETY: VIDIOC_S_FMT takes a v4l2_format.
-    unsafe { ioctl(fd, VIDIOC_S_FMT, &mut format) }?;
-    // The stream type selects the single-planar member of the union.
-    let format = unsafe { format.fmt.pix };
-    let pixel = PixelFormat::from_fourcc(FourCC::from(format.pixelformat))
-        .ok_or_else(|| io::Error::other("Unsupported capture format"))?;
-    let interval = device
-        .set_params(&Parameters::new(requested.interval))?
-        .interval;
-    let mode = Mode {
-        pixel,
-        width: format.width,
-        height: format.height,
-        interval,
-    };
-    let color = color(format, pixel);
-    let raw_layout = Layout::raw(pixel, mode.width, mode.height, format.bytesperline);
-    let mut decoder = (pixel == PixelFormat::Mjpeg)
-        .then(turbojpeg::Decompressor::new)
-        .transpose()
-        .map_err(io::Error::other)?;
-
-    // The driver drops a frame that arrives while it has no queued buffer, so
-    // it needs a second one to fill while the first is copied out.
-    let mut buffers = v4l2_requestbuffers {
-        count: 2,
-        type_: Type::VideoCapture as u32,
-        memory: Memory::Mmap as u32,
-        ..unsafe { std::mem::zeroed() }
-    };
-    // SAFETY: VIDIOC_REQBUFS takes a v4l2_requestbuffers.
-    unsafe { ioctl(fd, VIDIOC_REQBUFS, &mut buffers) }?;
-    if buffers.count == 0 {
-        return Err(io::Error::other("Driver allocated no capture buffers"));
-    }
-    let mapped = (0..buffers.count)
-        .map(|index| Mapping::new(fd, index))
-        .collect::<io::Result<Vec<_>>>()?;
-    let mut kind = Type::VideoCapture as u32;
-    // SAFETY: VIDIOC_STREAMON takes a 32-bit buffer type.
-    unsafe { ioctl(fd, VIDIOC_STREAMON, &mut kind) }?;
-    status.device = Some(source.clone());
-
+    let mut stream = device.start(requested)?;
+    let mode = stream.mode;
+    let color = stream.color;
+    let raw_layout = stream.raw_layout;
     let result = (|| {
+        let mut decoder = if mode.pixel == PixelFormat::Mjpeg {
+            Some(turbojpeg::Decompressor::new().map_err(io::Error::other)?)
+        } else {
+            None
+        };
+        status.device = Some(source.clone());
         if !status.publish(proxy) {
             return Ok(None);
         }
@@ -398,60 +292,25 @@ fn stream(
                 Err(TryRecvError::Disconnected) => return Ok(None),
                 _ => {}
             }
-            // The timeout keeps commands responsive when the device stops sending frames.
-            match handle.poll(libc::POLLIN, 100) {
-                Ok(0) => continue,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                result => result?,
+            let compressed = decoder.is_some();
+            let destination = {
+                let bytes = &mut bytes;
+                let jpeg = &mut jpeg;
+                move || {
+                    if bytes.capacity() == 0 {
+                        *bytes = std::mem::take(&mut inbox.lock().unwrap().spare);
+                    }
+                    if compressed { jpeg } else { bytes }
+                }
             };
-
-            let mut newest = None;
-            for _ in 0..buffers.count {
-                let mut ready = buffer(0);
-                // SAFETY: VIDIOC_DQBUF takes a v4l2_buffer.
-                match unsafe { ioctl(fd, VIDIOC_DQBUF, &mut ready) } {
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    result => result?,
-                }
-                let dequeued = monotonic_now();
-                let used = ready.bytesused as usize;
-                if ready.flags & V4L2_BUF_FLAG_ERROR != 0
-                    || used == 0
-                    || used > mapped[ready.index as usize].len
-                    || raw_layout.is_some_and(|layout| !layout.fits(used))
-                {
-                    // SAFETY: VIDIOC_QBUF takes a v4l2_buffer.
-                    unsafe { ioctl(fd, VIDIOC_QBUF, &mut buffer(ready.index)) }?;
-                    continue;
-                }
-                if let Some((older, _)) = newest.replace((ready, dequeued)) {
-                    // SAFETY: VIDIOC_QBUF takes a v4l2_buffer.
-                    unsafe { ioctl(fd, VIDIOC_QBUF, &mut buffer(older.index)) }?;
-                }
-            }
-            let Some((ready, dequeued)) = newest else {
+            // The timeout keeps commands responsive when the device stops sending frames.
+            let Some(Captured {
+                timestamp,
+                dequeued,
+            }) = stream.next(Duration::from_millis(100), destination)?
+            else {
                 continue;
             };
-            let data = &mapped[ready.index as usize];
-            let used = ready.bytesused as usize;
-            if bytes.capacity() == 0 {
-                bytes = std::mem::take(&mut inbox.lock().unwrap().spare);
-            }
-            let destination = if decoder.is_some() {
-                &mut jpeg
-            } else {
-                &mut bytes
-            };
-            destination.clear();
-            // DQBUF gives userspace ownership until QBUF returns the mapping to the driver.
-            destination
-                .extend_from_slice(unsafe { std::slice::from_raw_parts(data.ptr.cast(), used) });
-            // SAFETY: VIDIOC_QBUF takes a v4l2_buffer.
-            unsafe { ioctl(fd, VIDIOC_QBUF, &mut buffer(ready.index)) }?;
-            let timestamp = Duration::new(
-                ready.timestamp.tv_sec as u64,
-                ready.timestamp.tv_usec as u32 * 1_000,
-            );
 
             let layout = match &mut decoder {
                 Some(decoder) => decode_jpeg(decoder, &jpeg, &mut bytes, mode.width, mode.height),
@@ -481,67 +340,8 @@ fn stream(
             }
         }
     })();
-    // SAFETY: VIDIOC_STREAMOFF takes a 32-bit buffer type.
-    let stop = unsafe { ioctl(fd, VIDIOC_STREAMOFF, &mut kind) };
+    let stop = stream.stop();
     result.and_then(|command| stop.map(|()| command))
-}
-
-fn buffer(index: u32) -> v4l2_buffer {
-    v4l2_buffer {
-        index,
-        type_: Type::VideoCapture as u32,
-        memory: Memory::Mmap as u32,
-        ..unsafe { std::mem::zeroed() }
-    }
-}
-
-struct Mapping {
-    ptr: *mut libc::c_void,
-    len: usize,
-}
-
-impl Mapping {
-    fn new(fd: RawFd, index: u32) -> io::Result<Self> {
-        let mut query = buffer(index);
-        // SAFETY: VIDIOC_QUERYBUF takes a v4l2_buffer.
-        unsafe { ioctl(fd, VIDIOC_QUERYBUF, &mut query) }?;
-        let len = query.length as usize;
-        let ptr = unsafe {
-            v4l2::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                fd,
-                query.m.offset.into(),
-            )?
-        };
-        let mapping = Self { ptr, len };
-        // SAFETY: VIDIOC_QBUF takes a v4l2_buffer.
-        unsafe { ioctl(fd, VIDIOC_QBUF, &mut buffer(index)) }?;
-        Ok(mapping)
-    }
-}
-
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        // Each successful mmap owns the mapping until this value drops.
-        let _ = unsafe { v4l2::munmap(self.ptr, self.len) };
-    }
-}
-
-// SAFETY: The request must accept a pointer to T and value must satisfy its requirements.
-unsafe fn ioctl<T>(fd: RawFd, request: _IOC_TYPE, value: &mut T) -> io::Result<()> {
-    unsafe { v4l2::ioctl(fd, request, std::ptr::from_mut(value).cast()) }
-}
-
-pub fn monotonic_now() -> Duration {
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
-    Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
 
 #[cfg(test)]
@@ -553,7 +353,10 @@ mod tests {
             pixel,
             width,
             height,
-            interval: Fraction::new(num, den),
+            interval: ModeInterval {
+                numerator: num,
+                denominator: den,
+            },
         }
     }
 
@@ -587,7 +390,7 @@ mod tests {
     #[test]
     fn recovery_candidates_follow_scan_order_after_any_retry() {
         let source = |name: &str| Source {
-            path: PathBuf::from(name),
+            id: name.to_owned(),
             name: name.to_owned(),
         };
         let a = source("A");

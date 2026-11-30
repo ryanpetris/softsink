@@ -171,6 +171,19 @@ impl Geometry {
         self.zoom(view, steps, anchor);
     }
 
+    /// Zooms around `anchor` for a pinch that has scaled by `factor` since
+    /// the last call and by `total` since it began at `start`. Fit and Fill
+    /// follow `factor` exactly. Integer takes the multiple nearest to the one
+    /// at `start` scaled by `total`.
+    pub fn pinch(self, view: &mut View, factor: f64, start: View, total: f64, anchor: [f32; 2]) {
+        let steps = if self.scale == Scale::Integer {
+            (self.multiplier(start) * total).round() - self.multiplier(*view)
+        } else {
+            factor.ln() / WHEEL_ZOOM.ln()
+        };
+        self.zoom(view, steps, anchor);
+    }
+
     pub fn zoom(self, view: &mut View, steps: f64, anchor: [f32; 2]) {
         if !steps.is_finite() || steps == 0.0 {
             return;
@@ -395,6 +408,21 @@ mod tests {
         assert_eq!(geometry.place(view)[2], 500.0);
         geometry.scroll(&mut view, -15.0, 40.0, geometry.center());
         assert_eq!(geometry.place(view)[2], 400.0);
+    }
+
+    #[test]
+    fn integer_pinch_takes_the_nearest_multiple_of_its_start() {
+        let geometry = Geometry::new(Scale::Integer, [350; 2], [100; 2]).unwrap();
+        let mut view = View::default();
+        let start = view;
+        let mut total = 1.0;
+        for (factor, expected) in [(1.1, 300.0), (1.2, 400.0), (1.5, 600.0), (0.25, 300.0)] {
+            total *= factor;
+            geometry.pinch(&mut view, factor, start, total, geometry.center());
+            assert_eq!(geometry.place(view)[2], expected);
+        }
+        geometry.pinch(&mut view, 9.0, start, 9.0, geometry.center());
+        assert_eq!(geometry.place(view)[2], 2400.0);
     }
 
     #[test]

@@ -1,0 +1,21 @@
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::*;
+
+/// How the window and its controls fit the platform. Each platform module
+/// sets `SHELL` to one of these, so a build uses the others only in tests.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shell {
+    /// An undecorated window with a header of its own that moves, resizes,
+    /// and closes it, and a layout setting that chooses the header or the
+    /// immersive bar.
+    Custom,
+    /// A window with the platform's title bar and borders. The controls sit
+    /// in a header, or in the immersive bar while fullscreen.
+    Native,
+    /// A surface that fills the screen. The controls always float over the
+    /// video, and touch is the main input.
+    Mobile,
+}
