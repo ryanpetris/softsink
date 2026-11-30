@@ -280,7 +280,13 @@ impl Renderer {
             let mode = format!("{:?}", platform::PRESENT_MODE).to_lowercase();
             return Err(format!("Surface does not support {mode} presentation").into());
         }
-        if !caps.alpha_modes.contains(&CompositeAlphaMode::Opaque) {
+        // Auto resolves to one of these, and wgpu panics if neither exists.
+        if !caps.alpha_modes.iter().any(|mode| {
+            matches!(
+                mode,
+                CompositeAlphaMode::Opaque | CompositeAlphaMode::Inherit
+            )
+        }) {
             return Err("Surface does not support opaque alpha".into());
         }
         // Only a window with a frame of its own rounds its corners.
@@ -299,7 +305,9 @@ impl Renderer {
             height: size.height,
             present_mode: platform::PRESENT_MODE,
             desired_maximum_frame_latency: 1,
-            alpha_mode: CompositeAlphaMode::Opaque,
+            // Opaque where offered, otherwise Inherit, which Android surfaces
+            // use to take opacity from the window.
+            alpha_mode: CompositeAlphaMode::Auto,
             view_formats: vec![],
         };
         let create_pipeline = |label, source: &str, blend| {
@@ -446,13 +454,13 @@ impl Renderer {
         if self.size.width == 0 || self.size.height == 0 {
             return None;
         }
-        // Rounded corners need a surface the compositor blends. In every other
-        // state the surface stays opaque so the compositor skips blending.
+        // Only rounded corners need a surface the compositor blends with
+        // per-pixel alpha.
         let rounded = ui.rounded_corners(&self.window);
         let alpha_mode = if rounded {
             CompositeAlphaMode::PreMultiplied
         } else {
-            CompositeAlphaMode::Opaque
+            CompositeAlphaMode::Auto
         };
         if self.config.alpha_mode != alpha_mode {
             self.config.alpha_mode = alpha_mode;

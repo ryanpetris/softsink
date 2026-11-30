@@ -115,6 +115,10 @@ impl Device {
             descriptors.control_interface(interface),
             interface,
         )?;
+        // Selecting the zero-bandwidth setting before negotiation resets the
+        // streaming endpoints on the host and the device. Without it, some
+        // devices fail the first bulk transfer after the app starts.
+        usbfs::alternate(&video.file, interface, 0)?;
         let control = |selector, request, data: &mut [u8]| {
             if !active() {
                 return Err(io::ErrorKind::Interrupted.into());

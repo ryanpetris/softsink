@@ -1,15 +1,23 @@
-use android_activity::WindowManagerFlags as Flags;
 use std::sync::mpsc::Receiver;
 
+/// Keeps the screen on while capture is active. The activity sets the window
+/// flag itself because `AndroidApp::set_window_flags` waits for a write lock
+/// that the event loop holds for reading while it dispatches events.
 pub fn run(states: Receiver<bool>) {
-    let Ok(app) = super::app() else { return };
     for active in states {
-        let flag = Flags::KEEP_SCREEN_ON;
-        if active {
-            app.set_window_flags(flag, Flags::empty());
-        } else {
-            app.set_window_flags(Flags::empty(), flag);
-        }
+        keep_screen_on(active);
     }
-    app.set_window_flags(Flags::empty(), Flags::KEEP_SCREEN_ON);
+    keep_screen_on(false);
+}
+
+fn keep_screen_on(on: bool) {
+    let _ = super::with_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni::jni_str!("keepScreenOn"),
+            jni::jni_sig!("(Z)V"),
+            &[on.into()],
+        )
+        .map(drop)
+    });
 }

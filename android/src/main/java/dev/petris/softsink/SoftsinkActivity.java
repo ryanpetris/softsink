@@ -15,6 +15,7 @@ import android.os.Bundle;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import android.view.View;
+import android.view.WindowManager;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import java.io.*;
@@ -82,6 +83,14 @@ public final class SoftsinkActivity extends NativeActivity {
     @Override public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
         if (focus) hideBars();
+    }
+
+    public void keepScreenOn(boolean on) {
+        int flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
+        runOnUiThread(() -> {
+            if (on) getWindow().addFlags(flag);
+            else getWindow().clearFlags(flag);
+        });
     }
 
     public synchronized String[] videoDevices() {

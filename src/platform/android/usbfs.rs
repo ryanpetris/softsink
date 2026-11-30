@@ -83,7 +83,7 @@ pub fn control(
     result(unsafe { libc::ioctl(file.as_raw_fd(), libc::_IOWR::<Control>(USB, 0), &mut ctl) })
 }
 
-fn alternate(file: &File, interface: u8, alt: u8) -> io::Result<()> {
+pub fn alternate(file: &File, interface: u8, alt: u8) -> io::Result<()> {
     let setting = [u32::from(interface), u32::from(alt)];
     result(unsafe {
         libc::ioctl(
