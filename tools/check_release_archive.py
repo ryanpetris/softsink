@@ -73,6 +73,23 @@ def check_notices(archive, prefix, files, target):
             raise ValueError(f"Incorrect notice contents: {name}")
 
 
+def check_pe(stream):
+    header = stream.read(64)
+    if len(header) != 64 or header[:2] != b"MZ":
+        raise ValueError("Expected a Windows PE executable")
+    # The DOS header points to the PE signature, COFF header, and optional header.
+    stream.seek(int.from_bytes(header[60:64], "little"))
+    header = stream.read(94)
+    machine = int.from_bytes(header[4:6], "little")
+    characteristics = int.from_bytes(header[22:24], "little")
+    executable_image, dll = 0x0002, 0x2000
+    optional_magic = int.from_bytes(header[24:26], "little")
+    subsystem = int.from_bytes(header[92:94], "little")
+    if (header[:4] != b"PE\0\0" or (machine, optional_magic, subsystem) != (0x8664, 0x20B, 2)
+            or not characteristics & executable_image or characteristics & dll):
+        raise ValueError("Expected a Windows x86-64 GUI executable")
+
+
 def check_zip(path, version):
     with zipfile.ZipFile(path) as archive:
         members = archive.infolist()
@@ -80,7 +97,11 @@ def check_zip(path, version):
             raise ValueError("Duplicate archive member names")
         names = {member.filename for member in members if not member.is_dir()}
         required = DOCUMENTS | {"LICENSE"}
-        if path.stem.endswith("-macos-arm64"):
+        if path.stem.endswith("-windows-amd64"):
+            prefix, target = f"softsink-{version}-windows-amd64/", "x86_64-pc-windows-msvc"
+            with archive.open(prefix + "softsink.exe") as stream:
+                check_pe(stream)
+        elif path.stem.endswith("-macos-arm64"):
             prefix, target = f"softsink-{version}-macos-arm64/", "aarch64-apple-darwin"
             bundle = "Softsink.app/Contents/"
             binary = prefix + bundle + "MacOS/softsink"

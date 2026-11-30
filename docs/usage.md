@@ -1,10 +1,10 @@
 # Using Softsink
 
-Softsink displays live video and plays audio from UVC capture cards on Linux and macOS.
+Softsink displays live video and plays audio from UVC capture cards on Linux, Windows, and macOS.
 
 ## Capture Sources and Modes
 
-On startup, Softsink scans for capture devices (`/dev/video*` `uvcvideo` devices on Linux and USB cameras via AVFoundation on macOS) and opens the last source you selected, or the first device it finds. If no source is available or none starts, the window shows **No signal** and rescans every second. Opening the header bar's **Source** menu or the immersive side panel also triggers a rescan.
+On startup, Softsink scans for capture devices (`/dev/video*` `uvcvideo` devices on Linux, Media Foundation video capture devices on Windows, and USB cameras via AVFoundation on macOS) and opens the last source you selected, or the first device it finds. If no source is available or none starts, the window shows **No signal** and rescans every second. Opening the header bar's **Source** menu or the immersive side panel also triggers a rescan.
 
 Softsink lists discrete-resolution **MJPEG**, **YUYV**, and **NV12** modes (on macOS, AVFoundation delivers modes as **YUYV** or **NV12**). For stepwise frame intervals, it uses the shortest interval.
 
@@ -23,7 +23,7 @@ Two layouts are available:
 - **Framed** (default): Places a fixed header bar above the video with rounded top window corners when unmaximized. The left side holds icon buttons for five menus: **Source**, an arrow entering a square; **Mode**, a square wave; **Scale**, a square inside a dashed outline; **Orientation**, a rectangle with rotation arrows; and **Options**, a gear. **Options** stays open while you click its toggles. The mute button and volume slider follow when the source has audio. **Mode** and **Orientation** are unavailable while no source is open. The right side holds the copy button, toggles for the immersive layout and fullscreen, and minimize, maximize, and close buttons. Drag the header bar to move the window, or double-click it to maximize or restore the window.
 - **Immersive**: Fills the entire window with video. Fullscreen always uses this layout. Moving the pointer reveals a bottom bar with buttons for the side panel, copy, framed layout, fullscreen, and close. The side panel holds **Source**, **Mode**, **Scale**, **Orientation**, and **Options**. When the source has audio, an **Audio** section appears above **Options**. After 2 seconds without pointer activity, the bar and side panel slide away and the cursor hides unless the pointer rests over them or a menu is open. Drag the video to pan when the scaling mode allows it. To move the window, use your compositor's modifier+drag shortcut, such as `Super+drag` on GNOME.
 
-### macOS
+### Windows and macOS
 
 Softsink uses the system title bar and window borders with a minimum content size of 640x360 logical pixels. Outside fullscreen, the header bar sits below the title bar and keeps the five menus, volume controls, copy button, and fullscreen button; there is no Immersive layout button.
 
@@ -35,7 +35,7 @@ The copy button puts the current video frame on the clipboard with its rotation 
 
 ### Keyboard Shortcuts
 
-| Linux | macOS | Action |
+| Linux and Windows | macOS | Action |
 | --- | --- | --- |
 | `F11` | `F11` | Toggle fullscreen |
 | `Esc` | `Esc` | Close an open menu, then the immersive side panel, otherwise exit fullscreen |
@@ -66,7 +66,7 @@ Use the header bar's **Orientation** menu or the side panel's **Orientation** se
 
 ## Audio Passthrough
 
-Audio passthrough is enabled by default. Softsink finds the audio input belonging to the same capture card as the active video source and plays it to the default system output (PipeWire on Linux and Core Audio on macOS). Audio starts and stops with the video stream.
+Audio passthrough is enabled by default. Softsink finds the audio input belonging to the same capture card as the active video source and plays it to the default system output (PipeWire on Linux, WASAPI on Windows, and Core Audio on macOS). Audio starts and stops with the video stream.
 
 - **Adaptive sync**: Keeps roughly 10 ms of audio buffered and subtly adjusts the resampling rate to absorb clock drift between the capture card and the output.
 - **Controls**: Mute and volume changes take effect immediately, and moving the volume slider unmutes.
@@ -87,7 +87,7 @@ Before initial figures arrive, or whenever no frame has been presented for more 
 
 ## Screen Blanking
 
-By default, while video streams, Softsink inhibits screen blanking (`org.freedesktop.ScreenSaver` on the session D-Bus on Linux and an IOKit display sleep assertion on macOS). It releases the hold when capture stops, when you turn the option off, or when Softsink exits.
+By default, while video streams, Softsink inhibits screen blanking (`org.freedesktop.ScreenSaver` on the session D-Bus on Linux, `SetThreadExecutionState` on Windows, and an IOKit display sleep assertion on macOS). It releases the hold when capture stops, when you turn the option off, or when Softsink exits.
 
 Turn off **Keep screen awake** under **Options** in the header bar or side panel to let the screen blank. The toggle and saved setting always reflect your choice, even when the platform's sleep-inhibition service is unavailable.
 
@@ -96,6 +96,7 @@ Turn off **Keep screen awake** under **Options** in the header bar or side panel
 Settings are stored by platform:
 
 - **Linux**: `$XDG_CONFIG_HOME/softsink/config.toml` when `XDG_CONFIG_HOME` is an absolute path, or `~/.config/softsink/config.toml` otherwise.
+- **Windows**: `%APPDATA%\Softsink\config.toml`.
 - **macOS**: `~/Library/Application Support/dev.petris.softsink/config.toml`.
 
 | Key | Description |

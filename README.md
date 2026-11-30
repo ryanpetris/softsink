@@ -9,13 +9,13 @@
 </p>
 
 <p align="center">
-  Softsink displays live video and plays audio from UVC capture cards on Linux and macOS.
+  Softsink displays live video and plays audio from UVC capture cards on Linux, Windows, and macOS.
   Plug in a capture card and start viewing -- low-latency presentation, automatic audio passthrough, and controls that stay out of the way.
 </p>
 
 <p align="center">
   <a href="https://github.com/ryanpetris/softsink/releases/latest"><img src="https://img.shields.io/github/v/release/ryanpetris/softsink?label=latest" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-informational" alt="Platform: Linux and macOS">
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-informational" alt="Platform: Linux, Windows, and macOS">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
 
@@ -29,8 +29,8 @@
 
 ## Why Softsink
 
-- **Low-latency video**: Captures MJPEG, YUYV, and NV12 from UVC capture cards and presents with minimal buffering (Vulkan mailbox mode on Linux; Metal immediate presentation on macOS).
-- **Automatic audio passthrough**: Pairs the capture card's USB audio input automatically and routes it to your default output (PipeWire on Linux and Core Audio on macOS), using a ~10 ms adaptive resampling buffer to absorb clock drift.
+- **Low-latency video**: Captures MJPEG, YUYV, and NV12 from UVC capture cards and presents with minimal buffering (Vulkan mailbox mode on Linux and Windows; Metal immediate presentation on macOS).
+- **Automatic audio passthrough**: Pairs the capture card's USB audio input automatically and routes it to your default output (PipeWire on Linux, WASAPI on Windows, and Core Audio on macOS), using a ~10 ms adaptive resampling buffer to absorb clock drift.
 - **Out-of-the-way controls**: Uses a compact header bar (with **Framed** and **Immersive** layouts on Linux) and auto-hiding floating controls in `F11` fullscreen.
 - **Flexible scaling**: Choose **Fit**, **Fill**, **Stretch**, **Integer**, or **1:1** pixel scaling. Zoom in **Fit**, **Fill**, or **Integer**, and pan whenever **Fit**, **Fill**, **Integer**, or **1:1** crops the picture.
 - **Orientation controls**: Rotate or mirror the video, and Softsink saves the orientation per capture device.
@@ -47,6 +47,7 @@ Download the package for your platform from the [latest release](https://github.
   - Arch Linux: `sudo pacman -U softsink-*-x86_64.pkg.tar.zst`
   - Ubuntu 26.04 (`resolute`) or Debian 13 (substitute `trixie` for `resolute`): `sudo apt install ./softsink_*resolute_amd64.deb`
   - Other distributions: extract `softsink-<version>-linux-amd64.tar.gz` and run `./softsink`.
+- **Windows (10 and 11, x86-64)**: Extract `softsink-<version>-windows-amd64.zip` and run `softsink.exe`.
 - **macOS (13 or newer, Apple Silicon)**: Unzip `softsink-<version>-macos-arm64.zip`, move `Softsink.app` to `Applications`, and allow the ad-hoc signed app in **System Settings > Privacy & Security** on first launch.
 
 See the [Installation guide](docs/installation.md) for permissions and platform requirements.

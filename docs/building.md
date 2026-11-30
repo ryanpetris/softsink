@@ -1,6 +1,6 @@
 # Building Softsink
 
-This guide covers building Softsink locally on Linux and macOS, versioning release builds, building and validating Linux packages in containers, and the repository layout.
+This guide covers building Softsink locally on Linux, Windows, and macOS, versioning release builds, building and validating Linux packages in containers, and the repository layout.
 
 ## Building Locally
 
@@ -39,6 +39,23 @@ cargo build --locked --release
 cargo test --locked
 ```
 
+### Windows
+
+Build on Windows. Prerequisites:
+
+- Visual Studio Build Tools with the MSVC toolset and Windows SDK.
+- CMake, NASM, and Python 3.
+- Rust with the `x86_64-pc-windows-msvc` target (release builds use Rust 1.99.1).
+
+Build the release executable, package it into `build/release/softsink-<version>-windows-amd64.zip`, and check the archive from PowerShell:
+
+```powershell
+$version = if ($env:SOFTSINK_VERSION) { $env:SOFTSINK_VERSION } else { "0.0.0" }
+cargo build --locked --release --target x86_64-pc-windows-msvc
+python -X utf8 tools/package_windows.py target/x86_64-pc-windows-msvc/release/softsink.exe build/release
+python -X utf8 tools/check_release_archive.py "build/release/softsink-${version}-windows-amd64.zip" $version
+```
+
 ### macOS
 
 Build on macOS. Prerequisites:
@@ -63,7 +80,7 @@ Tracked manifests use `0.0.0`. Set `SOFTSINK_VERSION` to `MAJOR.MINOR.PATCH` (no
 - `SOURCE_DATE_EPOCH`: Unix timestamp in seconds for deterministic package timestamps.
 - `SOFTSINK_HOMEPAGE`: Package homepage URL override (defaults to `https://github.com/ryanpetris/softsink`).
 
-The GitHub Actions release workflow (`.github/workflows/release.yml`) triggers on `vMAJOR.MINOR.PATCH` tags, strips the leading `v` for `SOFTSINK_VERSION`, sets `SOURCE_DATE_EPOCH` from the tagged commit, builds and checks the Linux and macOS packages, and publishes them alongside `SHA256SUMS`.
+The GitHub Actions release workflow (`.github/workflows/release.yml`) triggers on `vMAJOR.MINOR.PATCH` tags, strips the leading `v` for `SOFTSINK_VERSION`, sets `SOURCE_DATE_EPOCH` from the tagged commit, builds and checks the Linux, Windows, and macOS packages, and publishes them alongside `SHA256SUMS`.
 
 ## Packaging with Containers
 
@@ -121,9 +138,9 @@ Each `check-package-*` recipe installs or extracts the built artifact in a fresh
 
 ## Repository Layout
 
-- `src/`: Rust application source and WGSL shaders. Platform-specific code lives in `src/platform/linux/` and `src/platform/macos/`.
+- `src/`: Rust application source and WGSL shaders. Platform-specific code lives in `src/platform/linux/`, `src/platform/windows/`, and `src/platform/macos/`.
 - `assets/`: Bundled Inter and Phosphor Icons fonts and their license texts.
 - `docs/`: Installation, usage, and build documentation.
 - `docker/`: Dockerfiles for Linux host builds and packaging, plus the `just` installer used by the release workflow.
-- `packaging/`: Arch (`PKGBUILD`), Debian/Ubuntu packaging files, desktop entry, icons, macOS (`packaging/macos/`) packaging files, container build/check scripts, and fallback third-party notices.
+- `packaging/`: Arch (`PKGBUILD`), Debian/Ubuntu packaging files, desktop entry, icons, Windows (`packaging/windows/`) and macOS (`packaging/macos/`) packaging files, container build/check scripts, and fallback third-party notices.
 - `tools/`: Version validation, third-party notice generation, packaging scripts (`tools/package_*.py`), release archive verification, and Linux package check scripts.

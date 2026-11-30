@@ -131,6 +131,41 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+  windows:
+    needs: validate
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      SOFTSINK_VERSION: ${{ needs.validate.outputs.version }}
+      SOURCE_DATE_EPOCH: ${{ needs.validate.outputs.epoch }}
+      RUSTUP_TOOLCHAIN: 1.99.1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal --target x86_64-pc-windows-msvc
+          choco install nasm -y --no-progress
+          Add-Content -Path $env:GITHUB_PATH -Value "$env:ProgramFiles\NASM"
+      - name: Build and check the Windows archive
+        shell: bash
+        run: |
+          nasm -v
+          cargo build --locked --release --target x86_64-pc-windows-msvc
+          python -X utf8 tools/package_windows.py target/x86_64-pc-windows-msvc/release/softsink.exe build/release
+          python -X utf8 tools/check_release_archive.py "build/release/softsink-$SOFTSINK_VERSION-windows-amd64.zip" "$SOFTSINK_VERSION"
+      - name: Record archive checksum
+        shell: bash
+        working-directory: build/release
+        run: sha256sum "softsink-$SOFTSINK_VERSION-windows-amd64.zip" > SHA256SUMS-windows
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-windows
+          path: build/release/
+          compression-level: 0
+          if-no-files-found: error
+
   macos:
     needs: validate
     runs-on: macos-15
@@ -162,7 +197,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [validate, linux, arch, debian, macos]
+    needs: [validate, linux, arch, debian, windows, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -180,13 +215,14 @@ jobs:
       - name: Verify release assets
         working-directory: release
         run: |
-          cat SHA256SUMS-{linux,arch,trixie,resolute,macos} > SHA256SUMS
+          cat SHA256SUMS-{linux,arch,trixie,resolute,windows,macos} > SHA256SUMS
           sha256sum -c SHA256SUMS
           test -f "softsink-$SOFTSINK_VERSION-linux-amd64.tar.gz"
           test -f "softsink-$SOFTSINK_VERSION-1-x86_64.pkg.tar.zst"
           for distribution in trixie resolute; do
             test -f "softsink_${SOFTSINK_VERSION}-1~${distribution}_amd64.deb"
           done
+          test -f "softsink-$SOFTSINK_VERSION-windows-amd64.zip"
           test -f "softsink-$SOFTSINK_VERSION-macos-arm64.zip"
       - name: Publish release
         env:
@@ -194,6 +230,7 @@ jobs:
         run: |
           gh release create "$RELEASE_TAG" --verify-tag --draft --generate-notes \
             release/*.tar.gz release/*.pkg.tar.zst release/*.deb \
+            "release/softsink-$SOFTSINK_VERSION-windows-amd64.zip" \
             "release/softsink-$SOFTSINK_VERSION-macos-arm64.zip" \
             release/SHA256SUMS
           gh release edit "$RELEASE_TAG" --draft=false

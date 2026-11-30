@@ -5,6 +5,7 @@ Packages, archives, and a `SHA256SUMS` checksum file are published on the [lates
 Supported platforms:
 
 - **Linux**: x86-64.
+- **Windows**: Windows 10 and 11 on x86-64.
 - **macOS**: macOS 13 or newer on Apple Silicon.
 
 ## Linux
@@ -48,6 +49,18 @@ Softsink on Linux requires:
 ### Launching
 
 Open **Softsink** from your application menu or run `softsink` from a terminal. The only command-line option is `--version`, which prints the build version.
+
+## Windows
+
+Download `softsink-<version>-windows-amd64.zip` from the latest release, extract it, and run `softsink.exe`. Running `softsink --version` from a terminal prints the build version.
+
+`softsink.exe` is unsigned, so the first launch can show a SmartScreen "Windows protected your PC" prompt. Choose **More info**, then **Run anyway**.
+
+Requirements and permissions:
+
+- **Graphics**: A GPU driver with Vulkan that supports mailbox presentation.
+- **Windows N editions**: Install the Media Feature Pack for camera capture.
+- **Camera and microphone access**: If no video appears, open **Settings > Privacy & security > Camera** on Windows 11 (or **Settings > Privacy > Camera** on Windows 10) and allow desktop apps to access the camera. Check **Settings > Privacy & security > Microphone** on Windows 11 (or **Settings > Privacy > Microphone** on Windows 10) for audio. Audio pairs automatically with the capture card's own audio input.
 
 ## macOS
 

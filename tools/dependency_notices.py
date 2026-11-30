@@ -45,7 +45,7 @@ def record(output, target=LINUX_TARGET):
         destination = output / "notices" / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, destination)
-        return {"file": str(destination.relative_to(output)),
+        return {"file": destination.relative_to(output).as_posix(),
                 "sha256": hashlib.sha256(destination.read_bytes()).hexdigest()}
 
     notice_sources = Path("packaging/notices")
