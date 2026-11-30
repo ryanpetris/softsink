@@ -229,8 +229,13 @@ impl Ui {
             && !window.is_maximized()
     }
 
+    /// Whether the immersive controls show. An open menu or panel keeps them
+    /// up until it closes, and closing it restarts the timeout.
     fn awake(&self) -> bool {
-        self.last_activity.elapsed() < HIDE_AFTER || self.over_controls || self.menu_open
+        self.last_activity.elapsed() < HIDE_AFTER
+            || self.over_controls
+            || self.menu_open
+            || self.panel
     }
 
     /// Whether the next frame draws any interface.
@@ -320,15 +325,20 @@ impl Ui {
         self.edge = None;
     }
 
-    /// Closes an open menu or the panel, or otherwise leaves fullscreen.
-    pub fn escape(&mut self, ctx: &egui::Context, window: &Window) {
+    /// Closes an open menu or the panel, or otherwise leaves fullscreen, and
+    /// returns whether it did any of these.
+    pub fn escape(&mut self, ctx: &egui::Context, window: &Window) -> bool {
         if Popup::is_any_open(ctx) {
             Popup::close_all(ctx);
         } else if self.panel {
             self.panel = false;
         } else if window.fullscreen().is_some() {
             window.set_fullscreen(None);
+        } else {
+            return false;
         }
+        self.activity();
+        true
     }
 
     pub fn show(
@@ -357,9 +367,7 @@ impl Ui {
         if top == 0.0 {
             self.source_menu_open = false;
             let awake = self.awake();
-            if !awake {
-                self.panel = false;
-            } else if !self.over_controls && !self.menu_open {
+            if awake && !self.over_controls && !self.menu_open && !self.panel {
                 ctx.request_repaint_after(HIDE_AFTER.saturating_sub(self.last_activity.elapsed()));
             }
             self.shown = ctx.animate_bool_with_time(Id::unique("bar"), awake, SLIDE_SECONDS);
@@ -368,15 +376,41 @@ impl Ui {
                 ctx.set_cursor_icon(CursorIcon::None);
             }
             let pointer = ctx.input(|input| input.pointer.hover_pos());
-            let bar = (self.shown > 0.0).then(|| self.bar(&ctx, window, panel, mode.is_some()));
+            let bar = (self.shown > 0.0).then(|| self.bar(&ctx, window, mode.is_some()));
             if let Some(rect) = bar {
                 over_controls |= pointer.is_some_and(|pointer| rect.contains(pointer));
             }
             if panel > 0.0 {
                 let rect = self.panel(&ctx, panel, audio, geometry, bar);
                 over_controls |= pointer.is_some_and(|pointer| rect.contains(pointer));
+                // A click or tap outside the panel and the bar closes the
+                // panel, as one outside a menu closes the menu.
+                let outside = ctx.input(|input| {
+                    let release = input.events.iter().rev().find_map(|event| match event {
+                        egui::Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: false,
+                            ..
+                        } => Some(*pos),
+                        _ => None,
+                    });
+                    input.pointer.any_click()
+                        && !self.video_input.multi_touch
+                        && release.is_some_and(|pos| {
+                            !rect.contains(pos) && !bar.is_some_and(|bar| bar.contains(pos))
+                        })
+                });
+                if outside {
+                    self.panel = false;
+                    self.activity();
+                }
             }
         } else {
+            // The header has no panel, so one left open in immersive closes,
+            // and it does not slide out when the controls float again.
+            self.panel = false;
+            ctx.animate_bool_with_time(Id::unique("panel"), false, 0.0);
             self.header(ui, window, audio, mode.is_some(), geometry);
         }
         if self.no_signal {
@@ -550,37 +584,21 @@ impl Ui {
             .inner
     }
 
-    /// Shows the button bar centred in the part of the window the panel
-    /// leaves uncovered.
-    fn bar(&mut self, ctx: &egui::Context, window: &Window, panel: f32, video: bool) -> egui::Rect {
-        let id = Id::unique("bar");
-        let mut x = -(PANEL_WIDTH + PANEL_MARGIN) * panel / 2.0;
-        // A phone leaves too little room beside the panel, so the bar stops
-        // short of the screen's left edge, using its width from the last pass.
-        if self.shell == Shell::Mobile
-            && let Some(bar) = ctx.memory(|memory| memory.area_rect(id))
-        {
-            let edge = (bar.width() - ctx.content_rect().width()) / 2.0 + PANEL_MARGIN;
-            x = x.max(edge.min(0.0));
-        }
+    /// Shows the button bar centred at the bottom of the window.
+    fn bar(&mut self, ctx: &egui::Context, window: &Window, video: bool) -> egui::Rect {
         let y = -20.0 + (1.0 - self.shown) * 80.0;
-        // On a phone the open panel can reach over the bar, and tapping the
-        // panel would raise it above a bar of the same order, hiding the
-        // button that closes it.
-        let order = if self.shell == Shell::Mobile {
-            Order::Tooltip
-        } else {
-            Order::Foreground
-        };
-        egui::Area::new(id)
-            .order(order)
-            .anchor(Align2::CENTER_BOTTOM, vec2(x, y))
+        egui::Area::new(Id::unique("bar"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, y))
             .constrain(false)
             .show(ctx, |ui| {
                 overlay_frame().inner_margin(6).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if icon_button(ui, icon::SLIDERS_HORIZONTAL, self.panel).clicked() {
                             self.panel = !self.panel;
+                            // Touch on a desktop shell is not otherwise
+                            // activity, and closing restarts the timeout.
+                            self.activity();
                             if self.panel {
                                 let _ = self.scan.try_send(());
                             }
@@ -635,12 +653,10 @@ impl Ui {
     ) -> egui::Rect {
         let screen = ctx.content_rect();
         let x = screen.right() - (PANEL_WIDTH + PANEL_MARGIN) * shown;
-        let bottom = if self.shell == Shell::Mobile {
-            bar.filter(|bar| bar.right() > x && bar.left() < screen.right())
-                .map_or(screen.bottom(), |bar| bar.top().min(screen.bottom()))
-        } else {
-            screen.bottom()
-        };
+        // The panel stops above the bar wherever the two would overlap.
+        let bottom = bar
+            .filter(|bar| bar.right() > x && bar.left() < screen.right())
+            .map_or(screen.bottom(), |bar| bar.top().min(screen.bottom()));
         egui::Area::new(Id::unique("panel"))
             .order(Order::Foreground)
             .fixed_pos(pos2(x, screen.top() + PANEL_MARGIN))
@@ -649,35 +665,38 @@ impl Ui {
                 overlay_frame().inner_margin(12).show(ui, |ui| {
                     ui.set_width(PANEL_WIDTH - 24.0);
                     ui.set_max_height((bottom - screen.top() - 2.0 * PANEL_MARGIN - 24.0).max(0.0));
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        section(ui, "Source");
-                        self.sources(ui);
-                        ui.add_space(8.0);
-                        section(ui, "Mode");
-                        self.mode_list(ui);
-                        ui.add_space(8.0);
-                        section(ui, "Scale");
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().button_padding.x = 8.0;
-                            self.scales(ui, geometry);
-                        });
-                        self.reset_zoom(ui, geometry);
-                        ui.add_space(8.0);
-                        section(ui, "Orientation");
-                        self.orientations(ui);
-                        ui.add_space(8.0);
-                        let readings = audio.readings();
-                        if readings.available || readings.unavailable {
-                            section(ui, "Audio");
-                            ui.horizontal(|ui| {
-                                let unavailable = readings.unavailable;
-                                self.audio_controls(ui, audio, f32::INFINITY, unavailable);
-                            });
+                    // The panel shrinks as far as needed to stay clear of the bar.
+                    egui::ScrollArea::vertical()
+                        .min_scrolled_height(0.0)
+                        .show(ui, |ui| {
+                            section(ui, "Source");
+                            self.sources(ui);
                             ui.add_space(8.0);
-                        }
-                        section(ui, "Options");
-                        self.options(ui);
-                    });
+                            section(ui, "Mode");
+                            self.mode_list(ui);
+                            ui.add_space(8.0);
+                            section(ui, "Scale");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().button_padding.x = 8.0;
+                                self.scales(ui, geometry);
+                            });
+                            self.reset_zoom(ui, geometry);
+                            ui.add_space(8.0);
+                            section(ui, "Orientation");
+                            self.orientations(ui);
+                            ui.add_space(8.0);
+                            let readings = audio.readings();
+                            if readings.available || readings.unavailable {
+                                section(ui, "Audio");
+                                ui.horizontal(|ui| {
+                                    let unavailable = readings.unavailable;
+                                    self.audio_controls(ui, audio, f32::INFINITY, unavailable);
+                                });
+                                ui.add_space(8.0);
+                            }
+                            section(ui, "Options");
+                            self.options(ui);
+                        });
                 });
             })
             .response
@@ -949,6 +968,9 @@ struct VideoInput {
     /// The two-finger gesture in progress: whether it zooms the video, the
     /// view when it began, and the factor pinched since.
     gesture: Option<(bool, View, f64)>,
+    /// Whether a second finger joined since the first one landed. egui
+    /// reads the first finger's lift as a tap even when it ends a pinch.
+    multi_touch: bool,
 }
 
 impl VideoInput {
@@ -1001,7 +1023,11 @@ impl VideoInput {
                     }
                     self.touches.retain(|t| t.0 != id);
                     if phase == TouchPhase::Start {
+                        if self.touches.is_empty() {
+                            self.multi_touch = false;
+                        }
                         self.touches.push((id, uncovered(pos), pos));
+                        self.multi_touch |= self.touches.len() >= 2;
                     }
                     self.dragging = false;
                     self.gesture = (self.touches.len() >= 2)
@@ -1820,6 +1846,7 @@ mod tests {
                 (egui::TouchId(1), true, pos2(25.0, 20.0)),
             ],
             gesture: Some((true, View::default(), 2.0)),
+            multi_touch: true,
         };
         ui.forget_input();
         assert_eq!(ui.video_input.pointer, None);
@@ -1865,6 +1892,16 @@ mod tests {
             ui.touched();
             assert_eq!(ui.awake(), wakes, "{shell:?}");
         }
+    }
+
+    #[test]
+    fn an_open_panel_keeps_the_controls_shown_until_it_closes() {
+        let mut ui = test_ui();
+        ui.last_activity = Instant::now().checked_sub(HIDE_AFTER).unwrap();
+        ui.panel = true;
+        assert!(ui.awake());
+        ui.panel = false;
+        assert!(!ui.awake());
     }
 
     #[test]

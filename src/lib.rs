@@ -108,7 +108,7 @@ impl ApplicationHandler<Event> for App {
         let result = (|| {
             let mut attributes = Window::default_attributes()
                 .with_title("Softsink")
-                // A smaller window puts the side panel over the button bar.
+                // A smaller window leaves the side panel too little room.
                 .with_min_inner_size(LogicalSize::new(640, 360));
             if let Some([width, height]) = ui.settings.window_size.filter(|size| !size.contains(&0))
             {
@@ -243,12 +243,17 @@ impl ApplicationHandler<Event> for App {
                         ui::toggle_fullscreen(&window);
                     }
                     #[cfg(target_os = "android")]
+                    // Back closes what is open before it leaves the app.
                     _ if event.logical_key
                         == Key::Named(winit::keyboard::NamedKey::BrowserBack) =>
                     {
-                        event_loop.exit();
+                        if !ui.escape(renderer.egui_ctx(), &window) {
+                            event_loop.exit();
+                        }
                     }
-                    PhysicalKey::Code(KeyCode::Escape) => ui.escape(renderer.egui_ctx(), &window),
+                    PhysicalKey::Code(KeyCode::Escape) => {
+                        ui.escape(renderer.egui_ctx(), &window);
+                    }
                     _ if self.modifiers == platform::SHORTCUT
                         && platform::unmodified_key(event).as_ref() == Key::Character("c") =>
                     {
