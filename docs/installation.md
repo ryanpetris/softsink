@@ -59,7 +59,7 @@ Download `softsink-<version>-windows-amd64.zip` from the latest release, extract
 
 Requirements and permissions:
 
-- **Graphics**: A GPU driver with Vulkan that supports mailbox presentation.
+- **Graphics**: A GPU driver with Vulkan or DirectX 12 that supports mailbox presentation. Softsink automatically selects a compatible driver.
 - **Windows N editions**: Install the Media Feature Pack for camera capture.
 - **Camera and microphone access**: If no video appears, open **Settings > Privacy & security > Camera** on Windows 11 (or **Settings > Privacy > Camera** on Windows 10) and allow desktop apps to access the camera. Check **Settings > Privacy & security > Microphone** on Windows 11 (or **Settings > Privacy > Microphone** on Windows 10) for audio. Audio pairs automatically with the capture card's own audio input.
 

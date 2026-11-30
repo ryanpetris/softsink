@@ -11,7 +11,7 @@ use egui::{
 };
 use egui_wgpu::ScreenDescriptor;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::window::{Fullscreen, ResizeDirection, Window};
+use winit::window::{ResizeDirection, Window};
 
 use crate::audio::{Audio, Readings};
 use crate::capture::{Command, Mode, Source, Status};
@@ -220,7 +220,7 @@ impl Ui {
         }
     }
 
-    /// Whether the window's top corners are rounded. Only a window with a
+    /// Whether the window's corners are rounded. Only a window with a
     /// frame of its own rounds them, and the immersive layout keeps them
     /// square so no video is clipped.
     pub fn rounded_corners(&self, window: &Window) -> bool {
@@ -333,7 +333,7 @@ impl Ui {
         } else if self.panel {
             self.panel = false;
         } else if window.fullscreen().is_some() {
-            window.set_fullscreen(None);
+            platform::set_fullscreen(window, false);
         } else {
             return false;
         }
@@ -350,6 +350,11 @@ impl Ui {
         audio: &Audio,
         screen: &ScreenDescriptor,
     ) {
+        // A window that went fullscreen or maximized under a resting pointer
+        // no longer resizes from the edge the pointer was on.
+        if window.fullscreen().is_some() || window.is_maximized() {
+            self.edge = None;
+        }
         let ctx = ui.ctx().clone();
         let rect = ui.max_rect();
         let mut over_controls = false;
@@ -467,7 +472,9 @@ impl Ui {
                 // a click.
                 let sense = Sense::click_and_drag();
                 let drag = custom.then(|| ui.interact(ui.max_rect(), Id::unique("header"), sense));
-                if drag.as_ref().is_some_and(egui::Response::drag_started)
+                if drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.drag_started_by(PointerButton::Primary))
                     && window.drag_window().is_ok()
                 {
                     ui.ctx().stop_dragging();
@@ -508,6 +515,15 @@ impl Ui {
                         .inner;
                     [menus, buttons]
                 });
+                // A secondary click opens the window menu, as on a title bar
+                // the system draws.
+                if let Some(drag) = &drag
+                    && drag.secondary_clicked()
+                    && let Some(pos) = drag.interact_pointer_pos()
+                {
+                    let scale = ui.ctx().pixels_per_point();
+                    window.show_window_menu(PhysicalPosition::new(pos.x * scale, pos.y * scale));
+                }
                 // egui pairs two clicks only when they release within the
                 // click distance of each other, so a second release that far
                 // from every control keeps both releases off the controls,
@@ -611,7 +627,7 @@ impl Ui {
                                         self.settings.layout = Layout::Framed;
                                         self.save_settings();
                                     }
-                                    window.set_fullscreen(None);
+                                    platform::set_fullscreen(window, false);
                                 }
                                 let fullscreen = window.fullscreen().is_some();
                                 let glyph = if fullscreen {
@@ -627,7 +643,7 @@ impl Ui {
                             // fullscreen also brings back the header.
                             Shell::Native => {
                                 if icon_button(ui, icon::CORNERS_IN, false).clicked() {
-                                    window.set_fullscreen(None);
+                                    platform::set_fullscreen(window, false);
                                 }
                             }
                             Shell::Mobile => {}
@@ -1112,11 +1128,7 @@ fn sizes(modes: &[Mode]) -> Vec<[u32; 2]> {
 }
 
 pub fn toggle_fullscreen(window: &Window) {
-    let fullscreen = window
-        .fullscreen()
-        .is_none()
-        .then_some(Fullscreen::Borderless(None));
-    window.set_fullscreen(fullscreen);
+    platform::set_fullscreen(window, window.fullscreen().is_none());
 }
 
 fn resize_cursor(edge: ResizeDirection) -> CursorIcon {

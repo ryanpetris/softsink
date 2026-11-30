@@ -15,7 +15,7 @@ use crate::audio::{Audio, Figures};
 use crate::capture::{Frame, Inbox, Mode};
 use crate::decode::{Color, Layout, LayoutKind};
 use crate::orientation::Orientation;
-use crate::platform::{self, Shell, monotonic_now};
+use crate::platform::{self, monotonic_now};
 use crate::scale;
 use crate::ui::{Ui, video_area};
 
@@ -46,6 +46,8 @@ pub struct Renderer {
     overlay: egui_wgpu::Renderer,
     stats: Stats,
     last_frame: Option<Instant>,
+    /// Whether the window's corners are rounded.
+    rounded: bool,
 }
 
 struct Video {
@@ -242,61 +244,139 @@ impl Stats {
     }
 }
 
+/// Returns the format to draw in when a surface with `caps` supports the
+/// presentation and alpha modes the renderer needs.
+fn surface_format(caps: &SurfaceCapabilities) -> Result<TextureFormat, String> {
+    let format = caps
+        .formats
+        .iter()
+        .copied()
+        .find(|format| {
+            matches!(
+                format,
+                TextureFormat::Bgra8Unorm | TextureFormat::Rgba8Unorm
+            )
+        })
+        .ok_or("Surface does not support Bgra8Unorm or Rgba8Unorm")?;
+    if !caps.present_modes.contains(&platform::PRESENT_MODE) {
+        let mode = format!("{:?}", platform::PRESENT_MODE).to_lowercase();
+        return Err(format!("Surface does not support {mode} presentation"));
+    }
+    // Auto resolves to one of these, and wgpu panics if neither exists.
+    if !caps.alpha_modes.iter().any(|mode| {
+        matches!(
+            mode,
+            CompositeAlphaMode::Opaque | CompositeAlphaMode::Inherit
+        )
+    }) {
+        return Err("Surface does not support opaque alpha".into());
+    }
+    // Corners Softsink rounds need a surface the compositor blends.
+    if platform::ROUNDS_CORNERS
+        && !caps
+            .alpha_modes
+            .contains(&CompositeAlphaMode::PreMultiplied)
+    {
+        return Err("Surface does not support pre-multiplied alpha".into());
+    }
+    Ok(format)
+}
+
+/// Opens a device on `adapter` when its surface supports what the renderer
+/// needs, naming the adapter in any error.
+async fn open(
+    surface: &Surface<'_>,
+    adapter: &Adapter,
+) -> Result<(Device, Queue, TextureFormat), String> {
+    let info = adapter.get_info();
+    let named = |message: String| format!("{} ({:?}): {message}", info.name, info.backend);
+    let format = surface_format(&surface.get_capabilities(adapter)).map_err(named)?;
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor {
+            // The renderer stays within the downlevel limits apart from
+            // texture size, as the surface and capture textures can exceed
+            // their texture size limit.
+            required_limits: Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            ..Default::default()
+        })
+        .await
+        .map_err(|request| named(request.to_string()))?;
+    Ok((device, queue, format))
+}
+
+/// Opens the first adapter that works, trying the preferred adapter's GPU
+/// on other backends first and, with `software`, software adapters last.
+async fn fallback(
+    instance: &Instance,
+    surface: &Surface<'_>,
+    gpu: Option<(u32, u32)>,
+    software: bool,
+) -> Option<(Device, Queue, TextureFormat)> {
+    let mut adapters = instance.enumerate_adapters(Backends::all()).await;
+    adapters.retain(|adapter| software || adapter.get_info().device_type != DeviceType::Cpu);
+    adapters.sort_by_key(|adapter| {
+        let info = adapter.get_info();
+        (
+            info.device_type == DeviceType::Cpu,
+            Some((info.vendor, info.device)) != gpu,
+        )
+    });
+    for adapter in adapters {
+        if let Ok(opened) = open(surface, &adapter).await {
+            let info = adapter.get_info();
+            eprintln!("Using graphics adapter {} ({:?})", info.name, info.backend);
+            return Some(opened);
+        }
+    }
+    None
+}
+
 impl Renderer {
     pub async fn new(window: Arc<Window>) -> Result<Self, Box<dyn Error>> {
-        let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
+        let descriptor = InstanceDescriptor::new_without_display_handle();
+        // FXC ships in the system directory, which Windows searches before
+        // the working directory and the PATH, where a stray DXC could
+        // otherwise break DirectX 12.
+        #[cfg(target_os = "windows")]
+        let descriptor = {
+            let mut descriptor = descriptor;
+            descriptor.backend_options.dx12.shader_compiler = Dx12Compiler::Fxc;
+            descriptor
+        };
+        let instance = Instance::new(descriptor);
         let surface = instance.create_surface(window.clone())?;
-        let adapter = instance
+        let preferred = instance
             .request_adapter(&RequestAdapterOptions {
                 compatible_surface: Some(&surface),
                 ..Default::default()
             })
-            .await?;
-        let (device, queue) = adapter
-            .request_device(&DeviceDescriptor {
-                // The surface and capture textures can exceed the default
-                // texture size limit.
-                required_limits: Limits {
-                    max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d,
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await?;
-        let caps = surface.get_capabilities(&adapter);
+            .await;
+        let gpu = preferred.as_ref().ok().map(|adapter| {
+            let info = adapter.get_info();
+            (info.vendor, info.device)
+        });
+        let software = preferred
+            .as_ref()
+            .is_ok_and(|adapter| adapter.get_info().device_type == DeviceType::Cpu);
+        let opened = match &preferred {
+            Ok(adapter) => open(&surface, adapter).await,
+            Err(request) => Err(request.to_string()),
+        };
+        // The preferred adapter can lack what the surface needs, such as a
+        // Vulkan driver without mailbox presentation, while another backend
+        // for the same GPU has it. A software renderer comes only after every
+        // hardware adapter. Failing all, the error stays the preferred
+        // adapter's.
+        let (device, queue, format) = match opened {
+            Ok(opened) if !software => opened,
+            Ok(opened) => fallback(&instance, &surface, gpu, false)
+                .await
+                .unwrap_or(opened),
+            Err(error) => fallback(&instance, &surface, gpu, true)
+                .await
+                .ok_or(error)?,
+        };
         let size = window.inner_size();
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|format| {
-                matches!(
-                    format,
-                    TextureFormat::Bgra8Unorm | TextureFormat::Rgba8Unorm
-                )
-            })
-            .ok_or("Surface does not support Bgra8Unorm or Rgba8Unorm")?;
-        if !caps.present_modes.contains(&platform::PRESENT_MODE) {
-            let mode = format!("{:?}", platform::PRESENT_MODE).to_lowercase();
-            return Err(format!("Surface does not support {mode} presentation").into());
-        }
-        // Auto resolves to one of these, and wgpu panics if neither exists.
-        if !caps.alpha_modes.iter().any(|mode| {
-            matches!(
-                mode,
-                CompositeAlphaMode::Opaque | CompositeAlphaMode::Inherit
-            )
-        }) {
-            return Err("Surface does not support opaque alpha".into());
-        }
-        // Only a window with a frame of its own rounds its corners.
-        if platform::SHELL == Shell::Custom
-            && !caps
-                .alpha_modes
-                .contains(&CompositeAlphaMode::PreMultiplied)
-        {
-            return Err("Surface does not support pre-multiplied alpha".into());
-        }
         let config = SurfaceConfiguration {
             usage: TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -394,6 +474,7 @@ impl Renderer {
             overlay,
             stats: Stats::default(),
             last_frame: None,
+            rounded: false,
         };
         renderer.resize(size);
         Ok(renderer)
@@ -454,18 +535,20 @@ impl Renderer {
         if self.size.width == 0 || self.size.height == 0 {
             return None;
         }
-        // Only rounded corners need a surface the compositor blends with
-        // per-pixel alpha.
         let rounded = ui.rounded_corners(&self.window);
-        let alpha_mode = if rounded {
-            CompositeAlphaMode::PreMultiplied
-        } else {
-            CompositeAlphaMode::Auto
-        };
-        if self.config.alpha_mode != alpha_mode {
-            self.config.alpha_mode = alpha_mode;
-            self.surface.configure(&self.device, &self.config);
-            self.window.set_transparent(rounded);
+        if self.rounded != rounded {
+            self.rounded = rounded;
+            // Only corners Softsink rounds need a surface the compositor
+            // blends with per-pixel alpha.
+            if platform::ROUNDS_CORNERS {
+                self.config.alpha_mode = if rounded {
+                    CompositeAlphaMode::PreMultiplied
+                } else {
+                    CompositeAlphaMode::Auto
+                };
+                self.surface.configure(&self.device, &self.config);
+            }
+            platform::round_corners(&self.window, rounded);
         }
         let output = match self.surface.get_current_texture() {
             CurrentSurfaceTexture::Success(output) | CurrentSurfaceTexture::Suboptimal(output) => {
@@ -587,7 +670,7 @@ impl Renderer {
             }
             // The layout can change while the interface is drawn, and a frame
             // that switched to immersive keeps its corners.
-            if rounded && ui.rounded_corners(&self.window) {
+            if platform::ROUNDS_CORNERS && rounded && ui.rounded_corners(&self.window) {
                 let style = self.egui.egui_ctx().global_style();
                 let radius =
                     f32::from(style.visuals.window_corner_radius.nw) * screen.pixels_per_point;
@@ -820,7 +903,25 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
-    use super::{latency_top, percentile};
+    use super::{latency_top, percentile, surface_format};
+    use crate::platform;
+    use wgpu::{CompositeAlphaMode, SurfaceCapabilities, TextureFormat};
+
+    #[test]
+    fn an_adapter_qualifies_only_with_the_platform_present_mode() {
+        let mut caps = SurfaceCapabilities {
+            formats: vec![TextureFormat::Bgra8Unorm],
+            present_modes: vec![platform::PRESENT_MODE],
+            alpha_modes: vec![
+                CompositeAlphaMode::Opaque,
+                CompositeAlphaMode::PreMultiplied,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(surface_format(&caps), Ok(TextureFormat::Bgra8Unorm));
+        caps.present_modes = vec![wgpu::PresentMode::Fifo];
+        assert!(surface_format(&caps).is_err());
+    }
 
     #[test]
     fn percentile_takes_the_nearest_rank() {

@@ -221,7 +221,10 @@ impl ApplicationHandler<Event> for App {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
-            } if let Some(edge) = ui.edge => {
+            } if let Some(edge) = ui.edge
+                && window.fullscreen().is_none()
+                && !window.is_maximized() =>
+            {
                 let _ = window.drag_resize_window(edge);
                 return;
             }

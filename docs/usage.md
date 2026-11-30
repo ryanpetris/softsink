@@ -14,16 +14,16 @@ Softsink lists discrete-resolution **MJPEG**, **YUYV**, and **NV12** modes (on m
 
 ## Layouts and Window Controls
 
-### Linux
+### Linux and Windows
 
-Softsink draws a borderless window with a minimum size of 640x360 logical pixels. Drag any window edge or corner to resize while the window is neither maximized nor fullscreen.
+Softsink draws a borderless window with a minimum size of 640x360 logical pixels. Drag any window edge or corner to resize while the window is neither maximized nor fullscreen. In the **Framed** layout, Softsink rounds the top two corners on Linux while the window is not maximized; Windows 11 applies its standard corner rounding while the window is neither maximized nor snapped; and Windows 10 keeps the corners square. In the **Immersive** layout, corners are square on both platforms.
 
 Two layouts are available:
 
-- **Framed** (default): Places a fixed header bar above the video with rounded top window corners when unmaximized. The left side holds icon buttons for five menus: **Source**, an arrow entering a square; **Mode**, a square wave; **Scale**, a square inside a dashed outline; **Orientation**, a rectangle with rotation arrows; and **Options**, a gear. **Options** stays open while you click its toggles. The mute button and volume slider follow when the source has audio. **Mode** and **Orientation** are unavailable while no source is open. The right side holds the copy button, toggles for the immersive layout and fullscreen, and minimize, maximize, and close buttons. Drag the header bar to move the window, or double-click it to maximize or restore the window.
-- **Immersive**: Fills the entire window with video. Fullscreen always uses this layout. Moving the pointer reveals a bottom bar with buttons for the side panel, copy, framed layout, fullscreen, and close. The side panel holds **Source**, **Mode**, **Scale**, **Orientation**, and **Options**. When the source has audio, an **Audio** section appears above **Options**. The side panel stays open until you close it with its bar button, `Esc`, or a click outside the panel and bar. The bar slides away and the cursor hides 2 seconds after the last input unless the pointer rests over the bar, a menu is open, or the side panel is open. Drag the video to pan when the scaling mode allows it. To move the window, use your compositor's modifier+drag shortcut, such as `Super+drag` on GNOME.
+- **Framed** (default): Places a fixed header bar above the video. The left side holds icon buttons for five menus: **Source**, an arrow entering a square; **Mode**, a square wave; **Scale**, a square inside a dashed outline; **Orientation**, a rectangle with rotation arrows; and **Options**, a gear. **Options** stays open while you click its toggles. The mute button and volume slider follow when the source has audio. **Mode** and **Orientation** are unavailable while no source is open. The right side holds the copy button, toggles for the immersive layout and fullscreen, and minimize, maximize, and close buttons. Drag the header bar to move the window, or double-click it to maximize or restore the window.
+- **Immersive**: Fills the entire window with video. Fullscreen always uses this layout. Moving the pointer reveals a bottom bar with buttons for the side panel, copy, framed layout, fullscreen, and close. The side panel holds **Source**, **Mode**, **Scale**, **Orientation**, and **Options**. When the source has audio, an **Audio** section appears above **Options**. The side panel stays open until you close it with its bar button, `Esc`, or a click outside the panel and bar. The bar slides away and the cursor hides 2 seconds after the last input unless the pointer rests over the bar, a menu is open, or the side panel is open. Drag the video to pan when the scaling mode allows it. To move the window on Linux, use your compositor's modifier+drag shortcut (such as `Super+drag` on GNOME); on Windows, switch to the **Framed** layout and drag the header bar.
 
-### Windows and macOS
+### macOS
 
 Softsink uses the system title bar and window borders with a minimum content size of 640x360 logical pixels. Outside fullscreen, the header bar sits below the title bar and keeps the five menus, volume controls, copy button, and fullscreen button; there is no Immersive layout button.
 
@@ -112,7 +112,7 @@ Settings are stored by platform:
 | `modes` | Per-device saved capture modes |
 | `orientations` | Per-device rotation and flips, omitted for devices at the default orientation |
 | `scale` | Scaling mode (`fit`, `fill`, `stretch`, `integer`, or `native`) |
-| `layout` | Window layout (`framed` or `immersive`); used on Linux only |
+| `layout` | Window layout (`framed` or `immersive`); used on Linux and Windows |
 | `window_size` | Logical `[width, height]`, tracked while unmaximized and non-fullscreen on desktop and saved on exit |
 | `stats` | Whether the stats readout is enabled |
 | `breakdown` | Whether the latency breakdown is expanded in the stats readout |

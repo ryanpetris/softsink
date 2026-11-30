@@ -14,7 +14,7 @@ use winit::event::KeyEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
 use winit::platform::android::EventLoopBuilderExtAndroid;
-use winit::window::WindowAttributes;
+use winit::window::{Fullscreen, Window, WindowAttributes};
 
 use super::Shell;
 use crate::capture::Event;
@@ -22,6 +22,12 @@ use crate::capture::Event;
 pub const SHELL: Shell = Shell::Mobile;
 pub const PRESENT_MODE: wgpu::PresentMode = wgpu::PresentMode::Mailbox;
 pub const SHORTCUT: ModifiersState = ModifiersState::CONTROL;
+
+/// Whether Softsink draws the window's rounded corners itself. The system
+/// frames this window.
+pub const ROUNDS_CORNERS: bool = false;
+
+pub fn round_corners(_: &Window, _: bool) {}
 
 static ACTIVITY: Mutex<Option<(AndroidApp, EventLoopProxy<Event>)>> = Mutex::new(None);
 
@@ -36,6 +42,11 @@ fn android_main(app: AndroidApp) {
         eprintln!("Softsink: {error}");
     }
     ACTIVITY.lock().unwrap().take();
+}
+
+/// Enters or leaves borderless fullscreen.
+pub fn set_fullscreen(window: &Window, fullscreen: bool) {
+    window.set_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
 }
 
 #[unsafe(no_mangle)]

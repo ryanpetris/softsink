@@ -16,7 +16,7 @@ use winit::platform::startup_notify::{
     EventLoopExtStartupNotify, WindowAttributesExtStartupNotify,
 };
 use winit::platform::wayland::WindowAttributesExtWayland;
-use winit::window::WindowAttributes;
+use winit::window::{Fullscreen, Window, WindowAttributes};
 
 use super::Shell;
 
@@ -28,6 +28,19 @@ pub const PRESENT_MODE: PresentMode = PresentMode::Mailbox;
 
 /// The modifier held for the copy and zoom shortcuts.
 pub const SHORTCUT: ModifiersState = ModifiersState::CONTROL;
+
+/// Whether Softsink draws the window's rounded corners itself.
+pub const ROUNDS_CORNERS: bool = true;
+
+/// Lets the compositor show the desktop through the corners Softsink rounds.
+pub fn round_corners(window: &Window, round: bool) {
+    window.set_transparent(round);
+}
+
+/// Enters or leaves borderless fullscreen.
+pub fn set_fullscreen(window: &Window, fullscreen: bool) {
+    window.set_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
+}
 
 pub fn settings_path() -> Option<PathBuf> {
     env::var_os("XDG_CONFIG_HOME")

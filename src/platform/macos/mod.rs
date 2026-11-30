@@ -19,7 +19,7 @@ use winit::event::KeyEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, ModifiersState};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-use winit::window::WindowAttributes;
+use winit::window::{Fullscreen, Window, WindowAttributes};
 
 use super::Shell;
 
@@ -32,10 +32,21 @@ pub const PRESENT_MODE: PresentMode = PresentMode::Immediate;
 /// The modifier held for the copy and zoom shortcuts.
 pub const SHORTCUT: ModifiersState = ModifiersState::SUPER;
 
+/// Whether Softsink draws the window's rounded corners itself. The system
+/// frames this window.
+pub const ROUNDS_CORNERS: bool = false;
+
+pub fn round_corners(_: &Window, _: bool) {}
+
 pub fn settings_path() -> Option<PathBuf> {
     env::var_os("HOME").map(|home| {
         PathBuf::from(home).join("Library/Application Support/dev.petris.softsink/config.toml")
     })
+}
+
+/// Enters or leaves borderless fullscreen.
+pub fn set_fullscreen(window: &Window, fullscreen: bool) {
+    window.set_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
 }
 
 /// The host time clock, which AVFoundation stamps captured frames with.
