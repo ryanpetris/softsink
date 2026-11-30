@@ -155,6 +155,11 @@ impl Ui {
         self.status = status;
     }
 
+    #[cfg(target_os = "android")]
+    pub fn capture_active(&self, active: bool) {
+        let _ = self.commands.send(Command::Active(active));
+    }
+
     pub fn stopped(&mut self) {
         self.streaming = false;
         self.update_inhibition();
@@ -363,12 +368,12 @@ impl Ui {
                 ctx.set_cursor_icon(CursorIcon::None);
             }
             let pointer = ctx.input(|input| input.pointer.hover_pos());
-            if self.shown > 0.0 {
-                let rect = self.bar(&ctx, window, panel, mode.is_some());
+            let bar = (self.shown > 0.0).then(|| self.bar(&ctx, window, panel, mode.is_some()));
+            if let Some(rect) = bar {
                 over_controls |= pointer.is_some_and(|pointer| rect.contains(pointer));
             }
             if panel > 0.0 {
-                let rect = self.panel(&ctx, panel, audio, geometry);
+                let rect = self.panel(&ctx, panel, audio, geometry, bar);
                 over_controls |= pointer.is_some_and(|pointer| rect.contains(pointer));
             }
         } else {
@@ -626,9 +631,16 @@ impl Ui {
         shown: f32,
         audio: &Audio,
         geometry: Option<Geometry>,
+        bar: Option<Rect>,
     ) -> egui::Rect {
         let screen = ctx.content_rect();
         let x = screen.right() - (PANEL_WIDTH + PANEL_MARGIN) * shown;
+        let bottom = if self.shell == Shell::Mobile {
+            bar.filter(|bar| bar.right() > x && bar.left() < screen.right())
+                .map_or(screen.bottom(), |bar| bar.top().min(screen.bottom()))
+        } else {
+            screen.bottom()
+        };
         egui::Area::new(Id::unique("panel"))
             .order(Order::Foreground)
             .fixed_pos(pos2(x, screen.top() + PANEL_MARGIN))
@@ -636,7 +648,7 @@ impl Ui {
             .show(ctx, |ui| {
                 overlay_frame().inner_margin(12).show(ui, |ui| {
                     ui.set_width(PANEL_WIDTH - 24.0);
-                    ui.set_max_height(screen.height() - 2.0 * PANEL_MARGIN - 24.0);
+                    ui.set_max_height((bottom - screen.top() - 2.0 * PANEL_MARGIN - 24.0).max(0.0));
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         section(ui, "Source");
                         self.sources(ui);
@@ -933,7 +945,7 @@ struct VideoInput {
     pointer: Option<egui::Pos2>,
     dragging: bool,
     /// The fingers down, each with whether it landed on uncovered video.
-    touches: Vec<(egui::TouchId, bool)>,
+    touches: Vec<(egui::TouchId, bool, egui::Pos2)>,
     /// The two-finger gesture in progress: whether it zooms the video, the
     /// view when it began, and the factor pinched since.
     gesture: Option<(bool, View, f64)>,
@@ -972,33 +984,35 @@ impl VideoInput {
 
         for event in events {
             match event {
-                // Touches arrive in order with the pointer events they
-                // drive, so each pointer event sees the fingers down at that
-                // moment. A pinch starts whenever a second finger lands, and
-                // whether it zooms depends on where its fingers landed, so
-                // controls that appear over them later do not interrupt it.
-                Event::Touch { id, phase, pos, .. } if pinch => match phase {
-                    TouchPhase::Start => {
-                        self.touches.push((id, uncovered(pos)));
-                        if self.touches.len() == 2 {
-                            let video = self.touches.iter().all(|&(_, video)| video);
-                            self.gesture = Some((video, *view, 1.0));
+                Event::Touch { id, phase, pos, .. } if pinch => {
+                    if phase == TouchPhase::Move {
+                        let single = self.touches.len() == 1;
+                        if let Some((_, video, last)) = self.touches.iter_mut().find(|t| t.0 == id)
+                        {
+                            if single
+                                && *video
+                                && let Some(geometry) = geometry.filter(|g| g.can_pan())
+                            {
+                                geometry.pan(view, physical(pos - *last));
+                            }
+                            *last = pos;
                         }
+                        continue;
                     }
-                    TouchPhase::End | TouchPhase::Cancel => {
-                        self.touches.retain(|&(touch, _)| touch != id);
-                        if self.touches.len() < 2 {
-                            self.gesture = None;
-                        }
+                    self.touches.retain(|t| t.0 != id);
+                    if phase == TouchPhase::Start {
+                        self.touches.push((id, uncovered(pos), pos));
                     }
-                    TouchPhase::Move => {}
-                },
+                    self.dragging = false;
+                    self.gesture = (self.touches.len() >= 2)
+                        .then(|| (self.touches.iter().all(|t| t.1), *view, 1.0));
+                }
                 Event::PointerMoved(pos) | Event::PointerButton { pos, .. } => {
                     // The first finger of a pinch also moves the pointer,
                     // which would pan the video away from the pinch center.
                     if let Some(previous) = self.pointer.replace(pos)
                         && self.dragging
-                        && self.touches.len() < 2
+                        && self.touches.is_empty()
                         && let Some(geometry) = geometry
                     {
                         geometry.pan(view, physical(pos - previous));
@@ -1009,8 +1023,10 @@ impl VideoInput {
                         ..
                     } = event
                     {
-                        self.dragging =
-                            pressed && geometry.is_some_and(Geometry::can_pan) && uncovered(pos);
+                        self.dragging = pressed
+                            && self.touches.is_empty()
+                            && geometry.is_some_and(Geometry::can_pan)
+                            && uncovered(pos);
                     }
                 }
                 Event::PointerGone => {
@@ -1715,12 +1731,79 @@ mod tests {
         assert_eq!(touch_passes(geometry, true, passes), expected);
     }
 
+    #[test]
+    fn surviving_finger_pans_after_the_pointer_disappears() {
+        let geometry = Geometry::new(Scale::Fill, [300, 200], [200, 200]).unwrap();
+        let first = pos2(60.0, 160.0);
+        let second = pos2(60.0, 180.0);
+        let mut passes = land(0, first, second).to_vec();
+        passes.push(vec![
+            touch(0, TouchPhase::End, first),
+            press(first, false),
+            Event::PointerGone,
+        ]);
+        let next = second + vec2(0.0, 8.0);
+        passes.push(vec![
+            touch(1, TouchPhase::Move, next),
+            Event::PointerMoved(next),
+        ]);
+        let mut expected = View::default();
+        geometry.pan(&mut expected, [0.0, 8.0]);
+        assert_eq!(touch_passes(geometry, true, passes), expected);
+    }
+
+    #[test]
+    fn a_third_finger_over_controls_prevents_video_zoom() {
+        let geometry = Geometry::new(Scale::Fill, [300, 200], [200, 200]).unwrap();
+        let mut passes = land(0, pos2(40.0, 160.0), pos2(60.0, 190.0)).to_vec();
+        passes.push(vec![touch(2, TouchPhase::Start, pos2(140.0, 120.0))]);
+        passes.push(spread([0, 1], [pos2(30.0, 150.0), pos2(75.0, 210.0)]));
+        assert_eq!(touch_passes(geometry, true, passes), View::default());
+    }
+
+    #[test]
+    fn reused_touch_id_still_pans_as_one_finger() {
+        let geometry = Geometry::new(Scale::Fill, [300, 200], [200, 200]).unwrap();
+        let point = pos2(20.0, 100.0);
+        let passes = vec![
+            vec![touch(0, TouchPhase::Start, point)],
+            vec![touch(0, TouchPhase::Start, point)],
+            vec![touch(0, TouchPhase::Move, point + vec2(0.0, 8.0))],
+        ];
+        let mut expected = View::default();
+        geometry.pan(&mut expected, [0.0, 8.0]);
+        assert_eq!(touch_passes(geometry, true, passes), expected);
+    }
+
     fn test_ui() -> Ui {
         let (commands, _) = std::sync::mpsc::channel();
         let (scan, _) = std::sync::mpsc::sync_channel(1);
         let (save, _) = std::sync::mpsc::channel();
         let (inhibition, _) = std::sync::mpsc::channel();
         Ui::new(commands, scan, Settings::default(), save, inhibition)
+    }
+
+    #[test]
+    fn portrait_panel_stays_above_the_mobile_bar() {
+        let mut ui = test_ui();
+        ui.shell = Shell::Mobile;
+        let ctx = egui::Context::default();
+        let audio = Audio::new(0.0, true).unwrap();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 440.0));
+        let bar = Rect::from_min_size(pos2(12.0, 370.0), vec2(90.0, 50.0));
+        for _ in 0..2 {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |root| {
+                    let panel = ui.panel(root.ctx(), 1.0, &audio, None, Some(bar));
+                    assert!(panel.bottom() <= bar.top(), "{panel:?}");
+                },
+            )
+            .drop_without_applying_deltas();
+        }
     }
 
     #[test]
@@ -1732,7 +1815,10 @@ mod tests {
         ui.video_input = VideoInput {
             pointer: Some(pos2(10.0, 20.0)),
             dragging: true,
-            touches: vec![(egui::TouchId(0), true), (egui::TouchId(1), true)],
+            touches: vec![
+                (egui::TouchId(0), true, pos2(20.0, 20.0)),
+                (egui::TouchId(1), true, pos2(25.0, 20.0)),
+            ],
             gesture: Some((true, View::default(), 2.0)),
         };
         ui.forget_input();

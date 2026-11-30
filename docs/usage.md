@@ -1,10 +1,10 @@
 # Using Softsink
 
-Softsink displays live video and plays audio from UVC capture cards on Linux, Windows, and macOS.
+Softsink displays live video and plays audio from UVC capture cards on Linux, Windows, macOS, and Android.
 
 ## Capture Sources and Modes
 
-On startup, Softsink scans for capture devices (`/dev/video*` `uvcvideo` devices on Linux, Media Foundation video capture devices on Windows, and USB cameras via AVFoundation on macOS) and opens the last source you selected, or the first device it finds. If no source is available or none starts, the window shows **No signal** and rescans every second. Opening the header bar's **Source** menu or the immersive side panel also triggers a rescan.
+On startup, Softsink scans for capture devices (`/dev/video*` `uvcvideo` devices on Linux, Media Foundation video capture devices on Windows, USB cameras via AVFoundation on macOS, and USB video-class devices directly on Android) and opens the last source you selected, or the first device it finds. If no source is available or none starts, the window shows **No signal** and rescans every second. Opening the header bar's **Source** menu or the immersive side panel also triggers a rescan.
 
 Softsink lists discrete-resolution **MJPEG**, **YUYV**, and **NV12** modes (on macOS, AVFoundation delivers modes as **YUYV** or **NV12**). For stepwise frame intervals, it uses the shortest interval.
 
@@ -29,6 +29,10 @@ Softsink uses the system title bar and window borders with a minimum content siz
 
 The floating immersive controls appear only in fullscreen (`F11` or the fullscreen button), where the bottom bar has buttons for the side panel, copy, exit fullscreen, and close. After 2 seconds without pointer activity, the bar, side panel, and cursor hide unless the pointer rests over them or a menu is open.
 
+### Android
+
+Softsink always runs full screen with the system bars hidden. Tap the video to show the bottom bar, which has only the side panel and copy buttons; every setting is in the side panel. The bar and side panel auto-hide after 2 seconds without input. Press **Back** to exit. Video capture and audio stop while the app is in the background and resume when you return to it.
+
 ### Copying Frames
 
 The copy button puts the current video frame on the clipboard with its rotation and flips applied. The image keeps the capture resolution, with width and height swapped at 90 and 270 degrees. It excludes the interface, scaling, zoom, pan, and black bars. The button is disabled while there is no video, and shows a check for a second once the image is on the clipboard. When the floating bottom bar is used, the check also brings the bar back. On Linux, you can paste the image while Softsink runs.
@@ -37,12 +41,14 @@ The copy button puts the current video frame on the clipboard with its rotation 
 
 | Linux and Windows | macOS | Action |
 | --- | --- | --- |
-| `F11` | `F11` | Toggle fullscreen |
-| `Esc` | `Esc` | Close an open menu, then the immersive side panel, otherwise exit fullscreen |
+| `F11` | `F11` | Toggle fullscreen (desktop only) |
+| `Esc` | `Esc` | Close an open menu, then the immersive side panel, otherwise exit fullscreen (desktop) |
 | `Ctrl+C` | `Cmd+C` | Copy the current frame to the clipboard |
 | `Ctrl+=` or `Ctrl++` | `Cmd+=` or `Cmd++` | Zoom in around the center of the video area |
 | `Ctrl+-` | `Cmd+-` | Zoom out around the center of the video area |
 | `Ctrl+0` | `Cmd+0` | Reset zoom and pan |
+
+Android supports the `Ctrl` shortcuts (`Ctrl+C`, `Ctrl+=` or `Ctrl++`, `Ctrl+-`, and `Ctrl+0`) with a hardware keyboard.
 
 ## Scaling
 
@@ -56,7 +62,7 @@ Select a scaling mode from the header bar's **Scale** menu or the side panel's *
 | **Integer** | Uses the largest whole-number multiple that fits, or shows 1x cropped when the video is larger than the area | Whole-number steps, capped at eight times the normal Integer size when zooming in | Along any overflowing axis |
 | **1:1** | Maps each video pixel to one physical screen pixel | No | Along any overflowing axis |
 
-- **Controls**: Scroll over uncovered video with the mouse wheel or touchpad to zoom around the pointer, use the zoom keyboard shortcuts to zoom around the center of the video area, and drag uncovered video with the primary mouse button to pan. Panning stops at the edges of the video.
+- **Controls**: On desktop, scroll over uncovered video with the mouse wheel or touchpad to zoom around the pointer, use the zoom keyboard shortcuts to zoom around the center of the video area, and drag uncovered video with the primary mouse button to pan. On Android, pinch with two fingers to zoom and drag with one finger to pan when the video overflows the screen. Panning stops at the edges of the video.
 - **Resetting the view**: While zoomed, **Scale** shows the zoom level next to the selected mode, such as **Fill 250%** or **Integer 3x**, and offers **Reset zoom**. **Reset zoom** and `Ctrl+0` (`Cmd+0` on macOS) restore the default zoom and centered view. Changing the scaling mode, capture source, capture mode, or orientation also resets the view, while stream recovery on the same source and mode preserves it. Softsink does not save zoom or pan when you quit.
 - **Window resizing**: Zoom stays relative to the size of the video area in **Fit** and **Fill**. **Integer** keeps the chosen multiple when you resize the window, even if shrinking the window puts that multiple above the zoom-in limit. If the window grows enough for a higher multiple to fit, **Integer** uses the normal size.
 
@@ -66,7 +72,7 @@ Use the header bar's **Orientation** menu or the side panel's **Orientation** se
 
 ## Audio Passthrough
 
-Audio passthrough is enabled by default. Softsink finds the audio input belonging to the same capture card as the active video source and plays it to the default system output (PipeWire on Linux, WASAPI on Windows, and Core Audio on macOS). Audio starts and stops with the video stream.
+Audio passthrough is enabled by default. Softsink finds the audio input belonging to the same capture card as the active video source and plays it to the default system output (PipeWire on Linux, WASAPI on Windows, Core Audio on macOS, and AAudio on Android). Audio starts and stops with the video stream.
 
 - **Adaptive sync**: Keeps roughly 10 ms of audio buffered and subtly adjusts the resampling rate to absorb clock drift between the capture card and the output.
 - **Controls**: Mute and volume changes take effect immediately, and moving the volume slider unmutes.
@@ -87,7 +93,7 @@ Before initial figures arrive, or whenever no frame has been presented for more 
 
 ## Screen Blanking
 
-By default, while video streams, Softsink inhibits screen blanking (`org.freedesktop.ScreenSaver` on the session D-Bus on Linux, `SetThreadExecutionState` on Windows, and an IOKit display sleep assertion on macOS). It releases the hold when capture stops, when you turn the option off, or when Softsink exits.
+By default, while video streams, Softsink inhibits screen blanking (`org.freedesktop.ScreenSaver` on the session D-Bus on Linux, `SetThreadExecutionState` on Windows, an IOKit display sleep assertion on macOS, and `KEEP_SCREEN_ON` on Android). It releases the hold when capture stops, when you turn the option off, when Android moves the app to the background, or when Softsink exits.
 
 Turn off **Keep screen awake** under **Options** in the header bar or side panel to let the screen blank. The toggle and saved setting always reflect your choice, even when the platform's sleep-inhibition service is unavailable.
 
@@ -98,6 +104,7 @@ Settings are stored by platform:
 - **Linux**: `$XDG_CONFIG_HOME/softsink/config.toml` when `XDG_CONFIG_HOME` is an absolute path, or `~/.config/softsink/config.toml` otherwise.
 - **Windows**: `%APPDATA%\Softsink\config.toml`.
 - **macOS**: `~/Library/Application Support/dev.petris.softsink/config.toml`.
+- **Android**: Inside the app's private storage (no user-visible file).
 
 | Key | Description |
 | --- | --- |
@@ -106,7 +113,7 @@ Settings are stored by platform:
 | `orientations` | Per-device rotation and flips, omitted for devices at the default orientation |
 | `scale` | Scaling mode (`fit`, `fill`, `stretch`, `integer`, or `native`) |
 | `layout` | Window layout (`framed` or `immersive`); used on Linux only |
-| `window_size` | Logical `[width, height]`, tracked while unmaximized and non-fullscreen and saved on exit |
+| `window_size` | Logical `[width, height]`, tracked while unmaximized and non-fullscreen on desktop and saved on exit |
 | `stats` | Whether the stats readout is enabled |
 | `breakdown` | Whether the latency breakdown is expanded in the stats readout |
 | `inhibit` | Whether Softsink inhibits screen blanking while video streams, `true` by default |

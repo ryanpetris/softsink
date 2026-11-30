@@ -97,7 +97,16 @@ def check_zip(path, version):
             raise ValueError("Duplicate archive member names")
         names = {member.filename for member in members if not member.is_dir()}
         required = DOCUMENTS | {"LICENSE"}
-        if path.stem.endswith("-windows-amd64"):
+        if path.suffix == ".apk":
+            prefix, target = "assets/", "aarch64-linux-android"
+            binary = "lib/arm64-v8a/libsoftsink.so"
+            if not {"AndroidManifest.xml", "classes.dex", binary} <= names:
+                raise ValueError("Missing APK manifest, classes, or arm64 library")
+            with archive.open(binary) as stream:
+                header = stream.read(20)
+            if header[:6] != b"\x7fELF\x02\x01" or header[16:20] != b"\x03\x00\xb7\x00":
+                raise ValueError("Expected an Android arm64 shared library")
+        elif path.stem.endswith("-windows-amd64"):
             prefix, target = f"softsink-{version}-windows-amd64/", "x86_64-pc-windows-msvc"
             with archive.open(prefix + "softsink.exe") as stream:
                 check_pe(stream)
@@ -121,9 +130,10 @@ def check_zip(path, version):
             raise ValueError(f"Unknown release archive: {path.name}")
 
         files = {name.removeprefix(prefix) for name in names if name.startswith(prefix)}
-        required.add("SHA256SUMS")
-        if len(files) != len(names):
-            raise ValueError("Unexpected files outside the archive root")
+        if path.suffix == ".zip":
+            required.add("SHA256SUMS")
+            if len(files) != len(names):
+                raise ValueError("Unexpected files outside the archive root")
         if not required <= files:
             raise ValueError(f"Missing archive files: {sorted(required - files)}")
         docs = {name for name in files if name.startswith("docs/")}
@@ -132,19 +142,20 @@ def check_zip(path, version):
         check_notices(archive, prefix, files, target)
         if archive.read(prefix + "VERSION") != version.encode("ascii") + b"\n":
             raise ValueError("Archive version does not match SOFTSINK_VERSION")
-        checksums = sorted(
-            f"{hashlib.sha256(archive.read(prefix + name)).hexdigest()}  ./{name}"
-            for name in files - {"SHA256SUMS"}
-        )
-        if sorted(archive.read(prefix + "SHA256SUMS").decode("utf-8").splitlines()) != checksums:
-            raise ValueError("Archive checksums do not match its payload")
+        if path.suffix == ".zip":
+            checksums = sorted(
+                f"{hashlib.sha256(archive.read(prefix + name)).hexdigest()}  ./{name}"
+                for name in files - {"SHA256SUMS"}
+            )
+            if sorted(archive.read(prefix + "SHA256SUMS").decode("utf-8").splitlines()) != checksums:
+                raise ValueError("Archive checksums do not match its payload")
     print(f"Checked {path.name}")
 
 
 if __name__ == "__main__":
     archive, version = sys.argv[1:]
     path = Path(archive)
-    if path.suffix == ".zip":
+    if path.suffix in {".zip", ".apk"}:
         check_zip(path, version)
     else:
         print(check(path, version))

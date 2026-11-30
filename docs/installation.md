@@ -7,6 +7,7 @@ Supported platforms:
 - **Linux**: x86-64.
 - **Windows**: Windows 10 and 11 on x86-64.
 - **macOS**: macOS 13 or newer on Apple Silicon.
+- **Android**: Android 10 or newer on arm64 phones and tablets with USB host (OTG) support.
 
 ## Linux
 
@@ -73,5 +74,32 @@ xattr -dr com.apple.quarantine /Applications/Softsink.app
 ```
 
 macOS asks for camera and microphone access on first use. If either permission is denied, there is no video or no audio; turn access back on under **System Settings > Privacy & Security > Camera** or **Microphone**.
+
+## Android
+
+Download `softsink-<version>-android-arm64.apk` from the latest release. The release APK is unsigned, so sign it with your own key using `apksigner` (from the Android SDK build-tools) before installing.
+
+Create a keystore once with `keytool` (from a JDK) if you do not already have one:
+
+```sh
+keytool -genkeypair -v -keystore my-release.jks -alias softsink -keyalg RSA -keysize 2048 -validity 10000
+```
+
+Sign and verify the APK (replace `1.2.3` with the release version):
+
+```sh
+VERSION=1.2.3
+apksigner sign --ks my-release.jks --out softsink-signed.apk "softsink-$VERSION-android-arm64.apk"
+apksigner verify softsink-signed.apk
+```
+
+Install the signed APK with `adb install -r softsink-signed.apk` or by opening the file on the device. Sign future updates with the same key.
+
+Connecting and permissions:
+
+- **USB OTG**: Connect the capture card through a USB OTG adapter or hub. Android offers to open Softsink when a capture card is plugged in.
+- **Permissions**: Softsink asks for camera access (Android requires it before granting USB access to video devices), microphone access (for the capture card's audio), and USB access to the card.
+- **Graphics**: Requires Vulkan with mailbox presentation.
+- **Android 10**: Some unpatched Android 10 devices cannot grant USB access to video devices to apps at all. This is an Android 10 platform limitation.
 
 See [Using Softsink](usage.md) for controls, capture modes, scaling, audio passthrough, and the stats overlay.

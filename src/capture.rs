@@ -80,6 +80,8 @@ impl Status {
 }
 
 pub enum Event {
+    #[cfg(target_os = "android")]
+    Lifecycle(i32),
     Frame,
     Status(Status),
     Stopped,
@@ -88,6 +90,8 @@ pub enum Event {
 }
 
 pub enum Command {
+    #[cfg(target_os = "android")]
+    Active(bool),
     Device(Source),
     Mode(Source, Mode),
     Sources(Vec<Source>),
@@ -132,6 +136,20 @@ fn requested_mode(listed: &[Mode], saved: Option<Mode>) -> Option<Mode> {
         .or_else(|| choose_mode(listed.iter().copied()))
 }
 
+enum Next {
+    Device(Source),
+    #[cfg(target_os = "android")]
+    Suspend,
+    Exit,
+}
+
+#[cfg(target_os = "android")]
+fn await_resume(commands: &Receiver<Command>) -> bool {
+    commands
+        .iter()
+        .any(|command| matches!(command, Command::Active(true)))
+}
+
 pub fn run(
     inbox: Arc<Mutex<Inbox>>,
     proxy: EventLoopProxy<Event>,
@@ -139,6 +157,10 @@ pub fn run(
     last_source: Option<String>,
     mut picked: BTreeMap<String, Mode>,
 ) {
+    #[cfg(target_os = "android")]
+    if !await_resume(&commands) {
+        return;
+    }
     let mut status = Status {
         devices: platform_capture::devices(),
         ..Default::default()
@@ -179,11 +201,20 @@ pub fn run(
                 }
             }
             match result {
-                Ok(Some(source)) => {
+                Ok(Next::Device(source)) => {
                     preferred = Some(source);
                     failed.clear();
                 }
-                Ok(None) => return,
+                Ok(Next::Exit) => return,
+                #[cfg(target_os = "android")]
+                Ok(Next::Suspend) => {
+                    if !await_resume(&commands) {
+                        return;
+                    }
+                    preferred = Some(source);
+                    status.devices = platform_capture::devices();
+                    failed.clear();
+                }
                 Err(error) => {
                     eprintln!("Capture failed for {}: {error}", source.name);
                     status.devices = platform_capture::devices();
@@ -227,6 +258,13 @@ pub fn run(
         }
         failed.clear();
         match commands.recv_timeout(Duration::from_secs(1)) {
+            #[cfg(target_os = "android")]
+            Ok(Command::Active(active)) => {
+                if !active && !await_resume(&commands) {
+                    return;
+                }
+                status.devices = platform_capture::devices();
+            }
             Ok(Command::Sources(sources)) => status.devices = sources,
             Ok(Command::Device(source)) => preferred = Some(source),
             Ok(Command::Mode(source, mode)) => {
@@ -246,14 +284,24 @@ fn stream(
     proxy: &EventLoopProxy<Event>,
     commands: &Receiver<Command>,
     manual: &mut Option<Mode>,
-) -> io::Result<Option<Source>> {
+) -> io::Result<Next> {
+    #[cfg(target_os = "android")]
+    if !crate::platform::foreground() {
+        return Ok(Next::Suspend);
+    }
     let device = platform_capture::open(source)?;
     status.modes = device.modes()?;
     let saved = picked.get(&source.name).copied();
     let requested = requested_mode(&status.modes, saved)
         .ok_or_else(|| io::Error::other("Device has no usable modes"))?;
     *manual = saved.filter(|&saved| saved == requested);
-    let mut stream = device.start(requested)?;
+    let stream = device.start(requested)?;
+    #[cfg(not(target_os = "android"))]
+    let mut stream = stream;
+    #[cfg(target_os = "android")]
+    let Some(mut stream) = stream else {
+        return Ok(Next::Suspend);
+    };
     let mode = stream.mode;
     let color = stream.color;
     let raw_layout = stream.raw_layout;
@@ -265,31 +313,33 @@ fn stream(
         };
         status.device = Some(source.clone());
         if !status.publish(proxy) {
-            return Ok(None);
+            return Ok(Next::Exit);
         }
         let mut jpeg = Vec::new();
         let mut bytes = Vec::new();
         loop {
             match commands.try_recv() {
+                #[cfg(target_os = "android")]
+                Ok(Command::Active(false)) => return Ok(Next::Suspend),
                 Ok(Command::Device(next))
                     if status.device.as_ref() != Some(&next) && status.devices.contains(&next) =>
                 {
-                    return Ok(Some(next));
+                    return Ok(Next::Device(next));
                 }
                 Ok(Command::Mode(source, mode)) => {
                     let selected = status.device.as_ref() == Some(&source);
-                    picked.insert(source.name, mode);
+                    picked.insert(source.name.clone(), mode);
                     if selected && status.mode != Some(mode) {
-                        return Ok(status.device.clone());
+                        return Ok(Next::Device(source));
                     }
                 }
                 Ok(Command::Sources(sources)) if sources != status.devices => {
                     status.devices = sources;
                     if !status.publish(proxy) {
-                        return Ok(None);
+                        return Ok(Next::Exit);
                     }
                 }
-                Err(TryRecvError::Disconnected) => return Ok(None),
+                Err(TryRecvError::Disconnected) => return Ok(Next::Exit),
                 _ => {}
             }
             let compressed = decoder.is_some();
@@ -329,18 +379,22 @@ fn stream(
             if status.mode.is_none() {
                 status.mode = Some(mode);
                 if !status.publish(proxy) {
-                    return Ok(None);
+                    return Ok(Next::Exit);
                 }
             }
             let previous = inbox.lock().unwrap().latest.replace(frame);
             let wake = previous.is_none();
             bytes = previous.map_or_else(Vec::new, |frame| frame.bytes);
             if wake && proxy.send_event(Event::Frame).is_err() {
-                return Ok(None);
+                return Ok(Next::Exit);
             }
         }
     })();
     let stop = stream.stop();
+    #[cfg(target_os = "android")]
+    if matches!(result, Ok(Next::Suspend)) {
+        return result;
+    }
     result.and_then(|command| stop.map(|()| command))
 }
 

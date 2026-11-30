@@ -1,0 +1,23 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.CAMERA"/>
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <application android:label="Softsink" android:icon="@drawable/softsink"
+        android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <activity android:name=".SoftsinkActivity" android:exported="true"
+            android:launchMode="singleTask" android:process=":viewer"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|density|uiMode|smallestScreenSize|navigation|touchscreen|locale|layoutDirection|fontScale|colorMode|fontWeightAdjustment|mcc|mnc|grammaticalGender">
+            <meta-data android:name="android.app.lib_name" android:value="softsink"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"/>
+            </intent-filter>
+            <meta-data android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/device_filter"/>
+        </activity>
+        <provider android:name=".FrameProvider" android:authorities="dev.petris.softsink.frames"
+            android:exported="false" android:grantUriPermissions="true"/>
+    </application>
+</manifest>

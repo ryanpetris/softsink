@@ -2,7 +2,7 @@
 
 ## Third-party notices
 
-Keep third-party notices current for every Rust dependency and bundled component built into every packaged target: `x86_64-unknown-linux-gnu` (Linux), `x86_64-pc-windows-msvc` (Windows), and `aarch64-apple-darwin` (macOS). `tools/package_host.py`, `tools/package_windows.py`, and `tools/package_macos.py` each call `tools/dependency_notices.py` to generate `notices/`, `dependencies.json`, and `DEPENDENCIES.md`. `tools/check_linux_package.py` validates notices for Linux packages, and `tools/check_release_archive.py` validates them for the Windows zip and macOS zip.
+Keep third-party notices current for every Rust dependency and bundled component built into every packaged target: `x86_64-unknown-linux-gnu` (Linux), `x86_64-pc-windows-msvc` (Windows), `aarch64-apple-darwin` (macOS), and `aarch64-linux-android` (Android). `tools/package_host.py`, `tools/package_windows.py`, `tools/package_macos.py`, and `tools/package_android.py` each call `tools/dependency_notices.py` to generate `notices/`, `dependencies.json`, and `DEPENDENCIES.md`. `tools/check_linux_package.py` validates notices for Linux packages, and `tools/check_release_archive.py` validates them for the Windows zip, macOS zip, and Android APK.
 
 ### When to update
 
@@ -15,7 +15,7 @@ Review third-party notices whenever you change any of the following:
 - `turbojpeg` or `turbojpeg-sys` (which bundles `libjpeg-turbo`).
 - `RUSTUP_TOOLCHAIN` in `docker/host.Dockerfile` or `.github/workflows/release.yml`.
 
-`dependency_notices.record(output, target=LINUX_TARGET)` in `tools/dependency_notices.py` takes a target triple, defaulting to `LINUX_TARGET` (`x86_64-unknown-linux-gnu`). Each packaging script passes its target explicitly: `tools/package_host.py` (`x86_64-unknown-linux-gnu`), `tools/package_windows.py` (`x86_64-pc-windows-msvc`), and `tools/package_macos.py` (`aarch64-apple-darwin`). It selects built crates and their features with `cargo tree` for that target, reads package details from `cargo metadata`, and skips the root package and dev-only dependencies.
+`dependency_notices.record(output, target=LINUX_TARGET)` in `tools/dependency_notices.py` takes a target triple, defaulting to `LINUX_TARGET` (`x86_64-unknown-linux-gnu`). Each packaging script passes its target explicitly: `tools/package_host.py` (`x86_64-unknown-linux-gnu`), `tools/package_windows.py` (`x86_64-pc-windows-msvc`), `tools/package_macos.py` (`aarch64-apple-darwin`), and `tools/package_android.py` (`aarch64-linux-android`). It selects built crates and their features with `cargo tree` for that target, reads package details from `cargo metadata`, and skips the root package and dev-only dependencies.
 
 ### Finding missing notices
 
@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory() as tmp:
 '
 ```
 
-Notices must be complete for every packaged target (`x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and `aarch64-apple-darwin`). To check any non-Linux target on the host, run `cargo fetch --locked --target <triple>` first and call `dependency_notices.record(out, "<triple>")`.
+Notices must be complete for every packaged target (`x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, and `aarch64-linux-android`). To check any non-Linux target on the host, run `cargo fetch --locked --target <triple>` first and call `dependency_notices.record(out, "<triple>")`.
 
 `tools/check_linux_package.py` and `tools/check_release_archive.py` only fail when a crate has no notices at all; they do not warn when a fallback crate updates, leaves the graph, or starts shipping its own license file. On every `Cargo.lock` change, audit every directory under `packaging/notices/crates/` against the selected crates of every packaged target and their Cargo cache roots.
 
@@ -57,7 +57,7 @@ When a crate leaves the graph or starts shipping its own license file, delete it
 
 ### Bundled components and Rust notices
 
-`tools/dependency_notices.py` always records `Inter` and `Phosphor Icons`, and conditionally records `PipeWire SPA headers` (when `pipewire` is in the target's selected graph) and `libjpeg-turbo` (along with the IJG attribution sentence in `DEPENDENCIES.md`, when `turbojpeg-sys` is in the target's selected graph). Linux packages require all four components (`tools/check_linux_package.py` checks that exact set), and Windows and macOS packages require `Inter`, `Phosphor Icons`, and `libjpeg-turbo` (`tools/check_release_archive.py` checks that exact set). Update all three scripts if you add, rename, or remove a component.
+`tools/dependency_notices.py` always records `Inter` and `Phosphor Icons`, and conditionally records `PipeWire SPA headers` (when `pipewire` is in the target's selected graph) and `libjpeg-turbo` (along with the IJG attribution sentence in `DEPENDENCIES.md`, when `turbojpeg-sys` is in the target's selected graph). Linux packages require all four components (`tools/check_linux_package.py` checks that exact set), and Windows, macOS, and Android packages require `Inter`, `Phosphor Icons`, and `libjpeg-turbo` (`tools/check_release_archive.py` checks that exact set). Update all three scripts if you add, rename, or remove a component.
 
 | Component | Source and files to check on update |
 | --- | --- |
@@ -81,8 +81,15 @@ unset HOST_ARCHIVE
 just DEB_DISTRIBUTION=trixie check-package-deb
 ```
 
-`tools/check_release_archive.py <artifact> <version>` validates the Linux tar, Windows zip, and macOS zip (use `python -X utf8` on Windows). Windows and macOS packages are built and checked only on their own systems or in `.github/workflows/release.yml`.
+On a Linux host with the Android prerequisites installed, build and check the Android APK:
+
+```sh
+python3 tools/package_android.py release
+python3 tools/check_release_archive.py "build/release/softsink-${SOFTSINK_VERSION:-0.0.0}-android-arm64.apk" "${SOFTSINK_VERSION:-0.0.0}"
+```
+
+`tools/check_release_archive.py <artifact> <version>` validates the Linux tar, Windows zip, macOS zip, and Android APK (use `python -X utf8` on Windows). Windows and macOS packages are built and checked only on their own systems or in `.github/workflows/release.yml`.
 
 ## Documentation packaging
 
-`tools/package_host.py`, `tools/package_windows.py`, and `tools/package_macos.py` copy `README.md` and `docs/` into release packages, and `tools/check_release_archive.py` checks the exact `DOCUMENTS` set. Keep `DOCUMENTS` in `tools/check_release_archive.py` aligned whenever files are added to or removed from `docs/`.
+`tools/package_host.py`, `tools/package_windows.py`, `tools/package_macos.py`, and `tools/package_android.py` copy `README.md` and `docs/` into release packages, and `tools/check_release_archive.py` checks the exact `DOCUMENTS` set. Keep `DOCUMENTS` in `tools/check_release_archive.py` aligned whenever files are added to or removed from `docs/`.

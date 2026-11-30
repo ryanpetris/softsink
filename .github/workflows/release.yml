@@ -196,8 +196,44 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+  android:
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SOFTSINK_VERSION: ${{ needs.validate.outputs.version }}
+      SOURCE_DATE_EPOCH: ${{ needs.validate.outputs.epoch }}
+      RUSTUP_TOOLCHAIN: 1.99.1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;30.0.16248370"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
+          cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Build and check the Android APK
+        run: |
+          python3 tools/package_android.py release
+          package="build/release/softsink-$SOFTSINK_VERSION-android-arm64.apk"
+          python3 tools/check_release_archive.py "$package" "$SOFTSINK_VERSION"
+          badging=$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$package")
+          grep -F " versionName='$SOFTSINK_VERSION'" <<< "$badging"
+          grep -Fx "sdkVersion:'29'" <<< "$badging"
+          grep -Fx "native-code: 'arm64-v8a'" <<< "$badging"
+      - name: Record APK checksum
+        working-directory: build/release
+        run: sha256sum "softsink-$SOFTSINK_VERSION-android-arm64.apk" > SHA256SUMS-android
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-android
+          path: build/release/
+          compression-level: 0
+          if-no-files-found: error
+
   publish:
-    needs: [validate, linux, arch, debian, windows, macos]
+    needs: [validate, linux, arch, debian, windows, macos, android]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -215,7 +251,7 @@ jobs:
       - name: Verify release assets
         working-directory: release
         run: |
-          cat SHA256SUMS-{linux,arch,trixie,resolute,windows,macos} > SHA256SUMS
+          cat SHA256SUMS-{linux,arch,trixie,resolute,windows,macos,android} > SHA256SUMS
           sha256sum -c SHA256SUMS
           test -f "softsink-$SOFTSINK_VERSION-linux-amd64.tar.gz"
           test -f "softsink-$SOFTSINK_VERSION-1-x86_64.pkg.tar.zst"
@@ -224,6 +260,7 @@ jobs:
           done
           test -f "softsink-$SOFTSINK_VERSION-windows-amd64.zip"
           test -f "softsink-$SOFTSINK_VERSION-macos-arm64.zip"
+          test -f "softsink-$SOFTSINK_VERSION-android-arm64.apk"
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -232,5 +269,5 @@ jobs:
             release/*.tar.gz release/*.pkg.tar.zst release/*.deb \
             "release/softsink-$SOFTSINK_VERSION-windows-amd64.zip" \
             "release/softsink-$SOFTSINK_VERSION-macos-arm64.zip" \
-            release/SHA256SUMS
+            "release/softsink-$SOFTSINK_VERSION-android-arm64.apk" release/SHA256SUMS
           gh release edit "$RELEASE_TAG" --draft=false

@@ -27,3 +27,8 @@ pub enum Shell {
     /// video, and touch is the main input.
     Mobile,
 }
+
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "android")]
+pub(crate) use android::*;

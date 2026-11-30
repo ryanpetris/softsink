@@ -8,6 +8,8 @@ mod render;
 mod scale;
 mod settings;
 mod ui;
+#[cfg(any(target_os = "android", test))]
+mod uvc;
 
 use std::error::Error;
 use std::sync::mpsc;
@@ -34,7 +36,36 @@ use ui::Ui;
 /// paste request from another program is such a wake.
 const IDLE: Duration = Duration::from_secs(3600);
 
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+struct ModifierKeys([ModifiersState; 2]);
+
+#[cfg(any(target_os = "android", test))]
+impl ModifierKeys {
+    fn update(&mut self, key: PhysicalKey, state: ElementState) -> ModifiersState {
+        let held = match key {
+            PhysicalKey::Code(KeyCode::ControlLeft) => Some((0, ModifiersState::CONTROL)),
+            PhysicalKey::Code(KeyCode::ControlRight) => Some((1, ModifiersState::CONTROL)),
+            PhysicalKey::Code(KeyCode::ShiftLeft) => Some((0, ModifiersState::SHIFT)),
+            PhysicalKey::Code(KeyCode::ShiftRight) => Some((1, ModifiersState::SHIFT)),
+            PhysicalKey::Code(KeyCode::AltLeft) => Some((0, ModifiersState::ALT)),
+            PhysicalKey::Code(KeyCode::AltRight) => Some((1, ModifiersState::ALT)),
+            PhysicalKey::Code(KeyCode::SuperLeft) => Some((0, ModifiersState::SUPER)),
+            PhysicalKey::Code(KeyCode::SuperRight) => Some((1, ModifiersState::SUPER)),
+            _ => None,
+        };
+        if let Some((side, modifier)) = held {
+            self.0[side].set(modifier, state.is_pressed());
+        }
+        self.0[0] | self.0[1]
+    }
+}
+
 struct App {
+    #[cfg(target_os = "android")]
+    active: bool,
+    #[cfg(target_os = "android")]
+    modifier_keys: ModifierKeys,
     audio: audio::Audio,
     inbox: Arc<Mutex<Inbox>>,
     ui: Ui,
@@ -46,6 +77,23 @@ struct App {
     error: Option<Box<dyn Error>>,
     /// The thread writing settings, until `save_settings` joins it.
     saver: Option<JoinHandle<()>>,
+}
+
+#[cfg(target_os = "android")]
+impl App {
+    fn capture_active(&mut self, foreground: bool) {
+        let active = foreground && self.renderer.is_some();
+        if active != self.active {
+            self.active = active;
+            self.ui.capture_active(active);
+            if !active {
+                self.audio.select(None);
+                self.ui.stopped();
+                self.modifier_keys = Default::default();
+                self.modifiers = ModifiersState::empty();
+            }
+        }
+    }
 }
 
 impl ApplicationHandler<Event> for App {
@@ -76,7 +124,11 @@ impl ApplicationHandler<Event> for App {
             Ok(renderer)
         })();
         match result {
-            Ok(renderer) => self.renderer = Some(renderer),
+            Ok(renderer) => {
+                self.renderer = Some(renderer);
+                #[cfg(target_os = "android")]
+                self.capture_active(platform::foreground());
+            }
             Err(error) => {
                 self.error = Some(error);
                 event_loop.exit();
@@ -87,12 +139,14 @@ impl ApplicationHandler<Event> for App {
     /// Drops the window and its renderer when the platform takes the surface
     /// away. The interface state stays for the next `resumed`.
     fn suspended(&mut self, _: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        self.capture_active(false);
         self.renderer = None;
         self.redraw_at = None;
         self.ui.forget_input();
     }
 
-    fn user_event(&mut self, _: &ActiveEventLoop, event: Event) {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: Event) {
         // A failed startup is on its way out and leaves the settings as they
         // were.
         if self.error.is_some() {
@@ -101,6 +155,10 @@ impl ApplicationHandler<Event> for App {
         let renderer = &mut self.renderer;
         let ui = &mut self.ui;
         match event {
+            #[cfg(target_os = "android")]
+            Event::Lifecycle(-1) => _event_loop.exit(),
+            #[cfg(target_os = "android")]
+            Event::Lifecycle(state) => self.capture_active(state == 1),
             Event::Frame => {
                 if let Some(renderer) = renderer {
                     renderer.window.request_redraw();
@@ -116,7 +174,13 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             Event::Status(status) => {
-                self.audio.select(status.device.as_ref());
+                #[cfg(target_os = "android")]
+                let select_audio = self.active;
+                #[cfg(not(target_os = "android"))]
+                let select_audio = true;
+                if select_audio {
+                    self.audio.select(status.device.as_ref());
+                }
                 if status.mode.is_none()
                     && let Some(renderer) = renderer
                 {
@@ -139,6 +203,17 @@ impl ApplicationHandler<Event> for App {
         let ui = &mut self.ui;
         let window = renderer.window.clone();
         let mut redraw = false;
+        #[cfg(target_os = "android")]
+        match &event {
+            WindowEvent::KeyboardInput { event, .. } => {
+                self.modifiers = self.modifier_keys.update(event.physical_key, event.state);
+            }
+            WindowEvent::Focused(false) => {
+                self.modifier_keys = Default::default();
+                self.modifiers = ModifiersState::empty();
+            }
+            _ => {}
+        }
         match &event {
             WindowEvent::CursorMoved { position, .. } => ui.pointer_moved(&window, *position),
             WindowEvent::CursorLeft { .. } => ui.pointer_left(),
@@ -159,11 +234,19 @@ impl ApplicationHandler<Event> for App {
                 if event.state == ElementState::Pressed && !event.repeat =>
             {
                 match event.physical_key {
-                    PhysicalKey::Code(KeyCode::F11) => {
+                    PhysicalKey::Code(KeyCode::F11)
+                        if platform::SHELL != platform::Shell::Mobile =>
+                    {
                         // Shows the controls so the egui pass runs and hides
                         // the cursor when they slide away.
                         ui.activity();
                         ui::toggle_fullscreen(&window);
+                    }
+                    #[cfg(target_os = "android")]
+                    _ if event.logical_key
+                        == Key::Named(winit::keyboard::NamedKey::BrowserBack) =>
+                    {
+                        event_loop.exit();
                     }
                     PhysicalKey::Code(KeyCode::Escape) => ui.escape(renderer.egui_ctx(), &window),
                     _ if self.modifiers == platform::SHORTCUT
@@ -172,7 +255,11 @@ impl ApplicationHandler<Event> for App {
                         ui.copy = true;
                     }
                     _ if zoom_modifiers(self.modifiers, platform::SHORTCUT) => {
-                        match event.logical_key.as_ref() {
+                        #[cfg(target_os = "android")]
+                        let key = platform::unmodified_key(event);
+                        #[cfg(not(target_os = "android"))]
+                        let key = &event.logical_key;
+                        match key.as_ref() {
                             Key::Character("=" | "+") => {
                                 ui.activity();
                                 renderer.zoom(ui, 1.0);
@@ -287,7 +374,7 @@ pub fn run(event_loop: EventLoop<Event>) -> Result<(), Box<dyn Error>> {
     let (commands, receiver) = mpsc::channel();
     let (scan, requests) = mpsc::sync_channel(1);
     let scan_commands = commands.clone();
-    std::thread::Builder::new()
+    let _scanner = std::thread::Builder::new()
         .name("scan".into())
         .spawn(move || capture::scan_on_request(requests, scan_commands))?;
     let (save, changes) = mpsc::channel();
@@ -309,10 +396,14 @@ pub fn run(event_loop: EventLoop<Event>) -> Result<(), Box<dyn Error>> {
     let capture_inbox = Arc::clone(&inbox);
     let source = settings.source.clone();
     let modes = settings.modes.clone();
-    std::thread::Builder::new()
+    let _capture = std::thread::Builder::new()
         .name("capture".into())
         .spawn(move || capture::run(capture_inbox, proxy, receiver, source, modes))?;
     let mut app = App {
+        #[cfg(target_os = "android")]
+        active: false,
+        #[cfg(target_os = "android")]
+        modifier_keys: Default::default(),
         audio,
         inbox,
         ui: Ui::new(commands, scan, settings, save, inhibition),
@@ -328,6 +419,11 @@ pub fn run(event_loop: EventLoop<Event>) -> Result<(), Box<dyn Error>> {
     app.save_settings();
     let error = app.error.take();
     drop(app);
+    #[cfg(target_os = "android")]
+    {
+        let _ = _scanner.join();
+        let _ = _capture.join();
+    }
     let _ = inhibitor.join();
     if let Some(copier) = copier {
         let _ = copier.join();
@@ -339,6 +435,23 @@ pub fn run(event_loop: EventLoop<Event>) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_modifiers_track_both_sides_of_a_hardware_keyboard() {
+        let mut keys = ModifierKeys::default();
+        let mut key = |code, state| keys.update(PhysicalKey::Code(code), state);
+        use ElementState::{Pressed, Released};
+        key(KeyCode::ControlLeft, Pressed);
+        key(KeyCode::ControlRight, Pressed);
+        key(KeyCode::ControlLeft, Released);
+        assert_eq!(key(KeyCode::KeyC, Pressed), ModifiersState::CONTROL);
+        assert_eq!(
+            key(KeyCode::ShiftRight, Pressed),
+            ModifiersState::CONTROL | ModifiersState::SHIFT
+        );
+        assert_eq!(key(KeyCode::ControlRight, Released), ModifiersState::SHIFT);
+        assert_eq!(key(KeyCode::ShiftRight, Released), ModifiersState::empty());
+    }
 
     #[test]
     fn zoom_shortcuts_take_the_platform_modifier_and_shift_only() {

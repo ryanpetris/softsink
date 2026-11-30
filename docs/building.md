@@ -1,6 +1,6 @@
 # Building Softsink
 
-This guide covers building Softsink locally on Linux, Windows, and macOS, versioning release builds, building and validating Linux packages in containers, and the repository layout.
+This guide covers building Softsink locally on Linux, Windows, macOS, and Android, versioning release builds, building and validating Linux packages in containers, and the repository layout.
 
 ## Building Locally
 
@@ -73,6 +73,33 @@ python3 tools/check_release_archive.py "build/release/softsink-${SOFTSINK_VERSIO
 
 `cargo run --release` also works unbundled; macOS then attributes camera and microphone permissions to the terminal app.
 
+### Android
+
+Build on Linux. Prerequisites:
+
+- JDK 17 or newer.
+- Python 3 and CMake.
+- The Android SDK with `ANDROID_HOME` set, plus platform 36, build-tools 36.0.0, and NDK `30.0.16248370` installed into the SDK with `sdkmanager` (`platforms;android-36`, `build-tools;36.0.0`, and `ndk;30.0.16248370`). Gradle selects NDK `30.0.16248370` from `ANDROID_HOME` for the packaging commands; `ANDROID_NDK_HOME` is only read when running `tools/package_android.py native` directly.
+- Rust with the `aarch64-linux-android` target (release builds use Rust 1.99.1) and `cargo-ndk` 4.1.2:
+
+```sh
+rustup target add aarch64-linux-android
+cargo install cargo-ndk --version 4.1.2 --locked
+```
+
+Build and check the unsigned release APK (`build/release/softsink-<version>-android-arm64.apk`):
+
+```sh
+python3 tools/package_android.py release
+python3 tools/check_release_archive.py "build/release/softsink-${SOFTSINK_VERSION:-0.0.0}-android-arm64.apk" "${SOFTSINK_VERSION:-0.0.0}"
+```
+
+Build a debug-signed APK (`build/release/softsink-<version>-android-arm64-debug.apk`) for `adb install`:
+
+```sh
+python3 tools/package_android.py debug
+```
+
 ## Versioning
 
 Tracked manifests use `0.0.0`. Set `SOFTSINK_VERSION` to `MAJOR.MINOR.PATCH` (no `v` prefix or leading zeroes) to stamp a release version into the binary and packages. Optional variables:
@@ -80,7 +107,7 @@ Tracked manifests use `0.0.0`. Set `SOFTSINK_VERSION` to `MAJOR.MINOR.PATCH` (no
 - `SOURCE_DATE_EPOCH`: Unix timestamp in seconds for deterministic package timestamps.
 - `SOFTSINK_HOMEPAGE`: Package homepage URL override (defaults to `https://github.com/ryanpetris/softsink`).
 
-The GitHub Actions release workflow (`.github/workflows/release.yml`) triggers on `vMAJOR.MINOR.PATCH` tags, strips the leading `v` for `SOFTSINK_VERSION`, sets `SOURCE_DATE_EPOCH` from the tagged commit, builds and checks the Linux, Windows, and macOS packages, and publishes them alongside `SHA256SUMS`.
+The GitHub Actions release workflow (`.github/workflows/release.yml`) triggers on `vMAJOR.MINOR.PATCH` tags, strips the leading `v` for `SOFTSINK_VERSION`, sets `SOURCE_DATE_EPOCH` from the tagged commit, builds and checks the Linux, Windows, macOS, and Android packages, and publishes them alongside `SHA256SUMS`.
 
 ## Packaging with Containers
 
@@ -138,7 +165,8 @@ Each `check-package-*` recipe installs or extracts the built artifact in a fresh
 
 ## Repository Layout
 
-- `src/`: Rust application source and WGSL shaders. Platform-specific code lives in `src/platform/linux/`, `src/platform/windows/`, and `src/platform/macos/`.
+- `src/`: Rust application source and WGSL shaders. Platform-specific code lives in `src/platform/linux/`, `src/platform/windows/`, `src/platform/macos/`, and `src/platform/android/`, and the userspace UVC driver used on Android is in `src/uvc/`.
+- `android/`: Android Gradle project, manifest, `SoftsinkActivity`, and `FrameProvider`.
 - `assets/`: Bundled Inter and Phosphor Icons fonts and their license texts.
 - `docs/`: Installation, usage, and build documentation.
 - `docker/`: Dockerfiles for Linux host builds and packaging, plus the `just` installer used by the release workflow.

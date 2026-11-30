@@ -2680,6 +2680,7 @@ dependencies = [
 name = "softsink"
 version = "0.0.0"
 dependencies = [
+ "android-activity",
  "audioadapter-buffers",
  "block2 0.6.2",
  "cpal",
@@ -2688,6 +2689,7 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "embed-resource",
+ "jni",
  "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
