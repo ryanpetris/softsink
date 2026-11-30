@@ -8,6 +8,18 @@ import subprocess
 
 LINUX_TARGET = "x86_64-unknown-linux-gnu"
 
+# Crates that ship no notices and share their upstream repository's fallback
+# directory under `packaging/notices/crates/`.
+SHARED_NOTICES = {
+    **dict.fromkeys(("ecolor", "egui-wgpu", "egui-winit", "emath", "epaint"), "egui"),
+    **dict.fromkeys((
+        "block2", "dispatch2", "objc-sys", "objc2-app-kit", "objc2-audio-toolbox",
+        "objc2-av-foundation", "objc2-core-audio", "objc2-core-audio-types",
+        "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "objc2-core-video",
+        "objc2-encode", "objc2-foundation", "objc2-io-kit", "objc2-metal", "objc2-quartz-core",
+    ), "objc2"),
+}
+
 
 def record(output, target=LINUX_TARGET):
     rust = subprocess.check_output(["rustc", "--version", "--verbose"], text=True).strip()
@@ -52,8 +64,7 @@ def record(output, target=LINUX_TARGET):
             paths.add(root / package["license_file"])
         texts = [copy(path, f"{prefix}/{path.relative_to(root)}") for path in sorted(paths)]
         if not texts:
-            name = package["name"]
-            project = "egui" if name in ("ecolor", "egui-wgpu", "egui-winit", "emath", "epaint") else name
+            project = SHARED_NOTICES.get(package["name"], package["name"])
             texts = [copy(path, f"{prefix}/{path.name}")
                      for path in sorted((notice_sources / "crates" / project).glob("*"))]
         vcs = root / ".cargo_vcs_info.json"

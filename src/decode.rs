@@ -48,6 +48,7 @@ pub struct Plane {
 }
 
 impl Plane {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn end(self) -> usize {
         self.offset
             + self.stride as usize * (self.height - 1) as usize
@@ -100,6 +101,9 @@ impl Layout {
         Some(Self { kind, planes })
     }
 
+    /// Whether a raw buffer of `len` bytes holds every plane. macOS
+    /// receives frames already split into planes, so it never checks one.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn fits(self, len: usize) -> bool {
         self.planes
             .into_iter()

@@ -1,10 +1,12 @@
 # Building Softsink
 
-This guide covers building Softsink locally, versioning release builds, and building and validating Linux packages in containers.
+This guide covers building Softsink locally on Linux and macOS, versioning release builds, building and validating Linux packages in containers, and the repository layout.
 
 ## Building Locally
 
-### Prerequisites
+### Linux
+
+Prerequisites:
 
 - Rust 1.95 or newer (release containers use Rust 1.99.1 via `rustup`).
 - A C compiler, `make`, `pkg-config`, `cmake`, and `nasm`. By default, `turbojpeg-sys` compiles and statically links a bundled `libjpeg-turbo`. Set `TURBOJPEG_SOURCE=pkg-config` to link a system `libjpeg-turbo` 3.0 or newer instead (which requires neither `cmake` nor `nasm`).
@@ -24,8 +26,6 @@ Arch Linux:
 sudo pacman -S base-devel clang cmake nasm pkgconf libpipewire alsa-lib
 ```
 
-### Build and Run
-
 Build and run from the repository root:
 
 ```sh
@@ -39,6 +39,23 @@ cargo build --locked --release
 cargo test --locked
 ```
 
+### macOS
+
+Build on macOS. Prerequisites:
+
+- Xcode Command Line Tools, CMake, and Python 3.
+- Rust with the `aarch64-apple-darwin` target (release builds use Rust 1.99.1).
+
+Build the release executable, package it into `build/release/softsink-<version>-macos-arm64.zip`, and check the archive:
+
+```sh
+MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --locked --release --target aarch64-apple-darwin
+python3 tools/package_macos.py target/aarch64-apple-darwin/release/softsink build/release
+python3 tools/check_release_archive.py "build/release/softsink-${SOFTSINK_VERSION:-0.0.0}-macos-arm64.zip" "${SOFTSINK_VERSION:-0.0.0}"
+```
+
+`cargo run --release` also works unbundled; macOS then attributes camera and microphone permissions to the terminal app.
+
 ## Versioning
 
 Tracked manifests use `0.0.0`. Set `SOFTSINK_VERSION` to `MAJOR.MINOR.PATCH` (no `v` prefix or leading zeroes) to stamp a release version into the binary and packages. Optional variables:
@@ -46,11 +63,11 @@ Tracked manifests use `0.0.0`. Set `SOFTSINK_VERSION` to `MAJOR.MINOR.PATCH` (no
 - `SOURCE_DATE_EPOCH`: Unix timestamp in seconds for deterministic package timestamps.
 - `SOFTSINK_HOMEPAGE`: Package homepage URL override (defaults to `https://github.com/ryanpetris/softsink`).
 
-The GitHub Actions release workflow (`.github/workflows/release.yml`) triggers on `vMAJOR.MINOR.PATCH` tags, strips the leading `v` for `SOFTSINK_VERSION`, sets `SOURCE_DATE_EPOCH` from the tagged commit, builds and validates all packages, and publishes them alongside `SHA256SUMS`.
+The GitHub Actions release workflow (`.github/workflows/release.yml`) triggers on `vMAJOR.MINOR.PATCH` tags, strips the leading `v` for `SOFTSINK_VERSION`, sets `SOURCE_DATE_EPOCH` from the tagged commit, builds and checks the Linux and macOS packages, and publishes them alongside `SHA256SUMS`.
 
 ## Packaging with Containers
 
-Packaging recipes run on Linux x86-64 inside containers built from `docker/` and write artifacts to `build/release/`.
+Linux packaging recipes run on Linux x86-64 inside containers built from `docker/` and write artifacts to `build/release/`.
 
 ### Prerequisites
 
@@ -104,9 +121,9 @@ Each `check-package-*` recipe installs or extracts the built artifact in a fresh
 
 ## Repository Layout
 
-- `src/`: Rust application source and WGSL shaders, with platform-specific code under `src/platform/` (Linux capture, audio, clipboard, and inhibitor in `src/platform/linux/`).
-- `assets/`: Bundled Inter font and license text.
+- `src/`: Rust application source and WGSL shaders. Platform-specific code lives in `src/platform/linux/` and `src/platform/macos/`.
+- `assets/`: Bundled Inter and Phosphor Icons fonts and their license texts.
 - `docs/`: Installation, usage, and build documentation.
-- `docker/`: Dockerfiles for host builds and packaging, plus the `just` installer used by the release workflow.
-- `packaging/`: Arch (`PKGBUILD`), Debian/Ubuntu packaging files, desktop entry, icons, container build/check scripts, and fallback third-party notices.
-- `tools/`: Version validation, third-party notice generation, release archive verification, and Linux package check scripts.
+- `docker/`: Dockerfiles for Linux host builds and packaging, plus the `just` installer used by the release workflow.
+- `packaging/`: Arch (`PKGBUILD`), Debian/Ubuntu packaging files, desktop entry, icons, macOS (`packaging/macos/`) packaging files, container build/check scripts, and fallback third-party notices.
+- `tools/`: Version validation, third-party notice generation, packaging scripts (`tools/package_*.py`), release archive verification, and Linux package check scripts.

@@ -131,8 +131,38 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+  macos:
+    needs: validate
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      SOFTSINK_VERSION: ${{ needs.validate.outputs.version }}
+      SOURCE_DATE_EPOCH: ${{ needs.validate.outputs.epoch }}
+      RUSTUP_TOOLCHAIN: 1.99.1
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-apple-darwin
+      - name: Build and check the macOS archive
+        run: |
+          cargo build --locked --release --target aarch64-apple-darwin
+          python3 tools/package_macos.py target/aarch64-apple-darwin/release/softsink build/release
+          python3 tools/check_release_archive.py "build/release/softsink-$SOFTSINK_VERSION-macos-arm64.zip" "$SOFTSINK_VERSION"
+      - name: Record archive checksum
+        working-directory: build/release
+        run: shasum -a 256 "softsink-$SOFTSINK_VERSION-macos-arm64.zip" > SHA256SUMS-macos
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-macos
+          path: build/release/
+          compression-level: 0
+          if-no-files-found: error
+
   publish:
-    needs: [validate, linux, arch, debian]
+    needs: [validate, linux, arch, debian, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -150,16 +180,20 @@ jobs:
       - name: Verify release assets
         working-directory: release
         run: |
-          cat SHA256SUMS-{linux,arch,trixie,resolute} > SHA256SUMS
+          cat SHA256SUMS-{linux,arch,trixie,resolute,macos} > SHA256SUMS
           sha256sum -c SHA256SUMS
           test -f "softsink-$SOFTSINK_VERSION-linux-amd64.tar.gz"
           test -f "softsink-$SOFTSINK_VERSION-1-x86_64.pkg.tar.zst"
           for distribution in trixie resolute; do
             test -f "softsink_${SOFTSINK_VERSION}-1~${distribution}_amd64.deb"
           done
+          test -f "softsink-$SOFTSINK_VERSION-macos-arm64.zip"
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$RELEASE_TAG" --verify-tag --draft --generate-notes release/*.tar.gz release/*.pkg.tar.zst release/*.deb release/SHA256SUMS
+          gh release create "$RELEASE_TAG" --verify-tag --draft --generate-notes \
+            release/*.tar.gz release/*.pkg.tar.zst release/*.deb \
+            "release/softsink-$SOFTSINK_VERSION-macos-arm64.zip" \
+            release/SHA256SUMS
           gh release edit "$RELEASE_TAG" --draft=false

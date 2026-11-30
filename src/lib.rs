@@ -12,6 +12,7 @@ mod ui;
 use std::error::Error;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
@@ -43,6 +44,8 @@ struct App {
     renderer: Option<Renderer>,
     redraw_at: Option<Instant>,
     error: Option<Box<dyn Error>>,
+    /// The thread writing settings, until `save_settings` joins it.
+    saver: Option<JoinHandle<()>>,
 }
 
 impl ApplicationHandler<Event> for App {
@@ -248,6 +251,24 @@ impl ApplicationHandler<Event> for App {
         let wake = self.redraw_at.unwrap_or_else(|| Instant::now() + IDLE);
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
     }
+
+    /// Quitting from the macOS app menu, the Dock, or logout ends the
+    /// process after this callback without returning from `run_app`.
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.save_settings();
+    }
+}
+
+impl App {
+    /// Saves the window size and waits for the settings to reach the disk.
+    /// Calls after the first do nothing.
+    fn save_settings(&mut self) {
+        self.ui.save_window_size();
+        self.ui.close_settings();
+        if let Some(saver) = self.saver.take() {
+            let _ = saver.join();
+        }
+    }
 }
 
 /// Whether `modifiers` select the zoom shortcuts: the platform's `shortcut`
@@ -300,12 +321,13 @@ pub fn run(event_loop: EventLoop<Event>) -> Result<(), Box<dyn Error>> {
         renderer: None,
         redraw_at: None,
         error: None,
+        saver: Some(saver),
     };
     let result = event_loop.run_app(&mut app);
-    app.ui.save_window_size();
+    // An event loop that fails can return without calling `exiting`.
+    app.save_settings();
     let error = app.error.take();
     drop(app);
-    let _ = saver.join();
     let _ = inhibitor.join();
     if let Some(copier) = copier {
         let _ = copier.join();

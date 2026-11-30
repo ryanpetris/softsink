@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::mpsc::{Sender, SyncSender};
+use std::sync::mpsc::{self, Sender, SyncSender};
 use std::time::{Duration, Instant};
 
 use egui::containers::menu::{MenuButton, MenuConfig, SubMenuButton};
@@ -180,6 +180,12 @@ impl Ui {
             .and_then(|source| self.settings.orientations.get(&source.name))
             .copied()
             .unwrap_or_default()
+    }
+
+    /// Ends the settings thread once it writes what is queued. Later saves
+    /// go nowhere.
+    pub fn close_settings(&mut self) {
+        self.save = mpsc::channel().0;
     }
 
     pub fn save_window_size(&mut self) {

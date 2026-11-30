@@ -2,6 +2,10 @@
 mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::*;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::*;
 
 /// How the window and its controls fit the platform. Each platform module
 /// sets `SHELL` to one of these, so a build uses the others only in tests.

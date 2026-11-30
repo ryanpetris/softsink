@@ -2,20 +2,20 @@
 
 ## Third-party notices
 
-Keep third-party notices current for every Rust dependency and bundled component built into the binary. `tools/package_host.py` calls `tools/dependency_notices.py` to generate `notices/`, `dependencies.json`, and `DEPENDENCIES.md`, and `tools/check_linux_package.py` validates them during package checks.
+Keep third-party notices current for every Rust dependency and bundled component built into every packaged target: `x86_64-unknown-linux-gnu` (Linux) and `aarch64-apple-darwin` (macOS). `tools/package_host.py` and `tools/package_macos.py` each call `tools/dependency_notices.py` to generate `notices/`, `dependencies.json`, and `DEPENDENCIES.md`. `tools/check_linux_package.py` validates notices for Linux packages, and `tools/check_release_archive.py` validates them for the macOS zip.
 
 ### When to update
 
 Review third-party notices whenever you change any of the following:
 
-- Dependencies in `Cargo.toml` or `Cargo.lock`.
+- Dependencies in `Cargo.toml` (including target-specific sections) or `Cargo.lock`.
 - `assets/Inter-Regular.ttf`.
 - `assets/Phosphor-Regular.ttf`.
 - `pipewire`, `libspa-sys`, or the base images set by `resolute_base` and `trixie_base` in `justfile` (which override the default in `docker/host.Dockerfile` and supply `libpipewire-0.3-dev`).
 - `turbojpeg` or `turbojpeg-sys` (which bundles `libjpeg-turbo`).
-- `RUSTUP_TOOLCHAIN` in `docker/host.Dockerfile`.
+- `RUSTUP_TOOLCHAIN` in `docker/host.Dockerfile` or `.github/workflows/release.yml`.
 
-`dependency_notices.record(output, target=LINUX_TARGET)` in `tools/dependency_notices.py` takes a target triple, defaulting to `LINUX_TARGET` (`x86_64-unknown-linux-gnu`), which `tools/package_host.py` passes explicitly for Linux packages. It selects built crates and their features with `cargo tree` for that target, reads package details from `cargo metadata`, and skips the root package and dev-only dependencies.
+`dependency_notices.record(output, target=LINUX_TARGET)` in `tools/dependency_notices.py` takes a target triple, defaulting to `LINUX_TARGET` (`x86_64-unknown-linux-gnu`). Each packaging script passes its target explicitly: `tools/package_host.py` (`x86_64-unknown-linux-gnu`) and `tools/package_macos.py` (`aarch64-apple-darwin`). It selects built crates and their features with `cargo tree` for that target, reads package details from `cargo metadata`, and skips the root package and dev-only dependencies.
 
 ### Finding missing notices
 
@@ -39,9 +39,9 @@ with tempfile.TemporaryDirectory() as tmp:
 '
 ```
 
-To check another target, run `cargo fetch --locked --target <triple>` first and call `dependency_notices.record(out, "<triple>")`.
+Notices must be complete for every packaged target (`x86_64-unknown-linux-gnu` and `aarch64-apple-darwin`). To check any non-Linux target on the host, run `cargo fetch --locked --target <triple>` first and call `dependency_notices.record(out, "<triple>")`.
 
-`tools/check_linux_package.py` only fails when a crate has no notices at all; it does not warn when a fallback crate updates, leaves the graph, or starts shipping its own license file. On every `Cargo.lock` change, audit every directory under `packaging/notices/crates/` against the selected crates of every packaged target and their Cargo cache roots.
+`tools/check_linux_package.py` and `tools/check_release_archive.py` only fail when a crate has no notices at all; they do not warn when a fallback crate updates, leaves the graph, or starts shipping its own license file. On every `Cargo.lock` change, audit every directory under `packaging/notices/crates/` against the selected crates of every packaged target and their Cargo cache roots.
 
 ### Adding, updating, and removing crate fallbacks
 
@@ -50,14 +50,14 @@ For each selected crate that ships no license file:
 1. Locate the upstream repository and exact revision from `dependencies.json` (`repository` and `vcs`) or `.cargo_vcs_info.json` in Cargo's cache.
 2. Copy all matching license and third-party notice files from that release tag or commit (matching the crate's declared `license` field; include dual-license files and extra notices such as `accesskit`'s `LICENSE.chromium`).
 3. Place files directly in `packaging/notices/crates/<project>/` with no subdirectories (`tools/dependency_notices.py` copies `glob("*")` with `shutil.copyfile`).
-4. Map shared-repo crates in `tools/dependency_notices.py` if needed (default `<project>` is the crate name; `ecolor`, `egui-wgpu`, `egui-winit`, `emath`, and `epaint` currently share `packaging/notices/crates/egui/`).
+4. Map shared-repo crates in `SHARED_NOTICES` in `tools/dependency_notices.py` if needed (default `<project>` is the crate name; `ecolor`, `egui-wgpu`, `egui-winit`, `emath`, and `epaint` currently share `packaging/notices/crates/egui/`, and `block2`, `dispatch2`, `objc-sys`, and the `objc2-*` crates from the `objc2` repository share `packaging/notices/crates/objc2/`).
 5. If `Cargo.lock` resolves multiple versions of a crate, verify the fallback applies to every resolved version or split the mapping in `tools/dependency_notices.py` if terms diverge.
 
-When a crate leaves the graph or starts shipping its own license file, delete its `packaging/notices/crates/<project>/` directory only when no other selected crate or version uses it, and remove its name from any shared `project` mapping in `tools/dependency_notices.py`.
+When a crate leaves the graph or starts shipping its own license file, delete its `packaging/notices/crates/<project>/` directory only when no other selected crate or version uses it, and remove its name from `SHARED_NOTICES` in `tools/dependency_notices.py`.
 
 ### Bundled components and Rust notices
 
-`tools/dependency_notices.py` always records `Inter` and `Phosphor Icons`, and conditionally records `PipeWire SPA headers` (when `pipewire` is in the target's selected graph) and `libjpeg-turbo` (along with the IJG attribution sentence in `DEPENDENCIES.md`, when `turbojpeg-sys` is in the target's selected graph). Linux packages require all four components, and `tools/check_linux_package.py` checks that exact set. Update both scripts if you add, rename, or remove a component.
+`tools/dependency_notices.py` always records `Inter` and `Phosphor Icons`, and conditionally records `PipeWire SPA headers` (when `pipewire` is in the target's selected graph) and `libjpeg-turbo` (along with the IJG attribution sentence in `DEPENDENCIES.md`, when `turbojpeg-sys` is in the target's selected graph). Linux packages require all four components (`tools/check_linux_package.py` checks that exact set), and macOS packages require `Inter`, `Phosphor Icons`, and `libjpeg-turbo` (`tools/check_release_archive.py` checks that exact set). Update all three scripts if you add, rename, or remove a component.
 
 | Component | Source and files to check on update |
 | --- | --- |
@@ -66,11 +66,11 @@ When a crate leaves the graph or starts shipping its own license file, delete it
 | `PipeWire SPA headers` | Check PipeWire's `COPYING` for the `libpipewire-0.3-dev` version installed in `resolute_base` and `trixie_base`, update `packaging/notices/PipeWire-COPYING.txt` if changed, and verify `MIT` in `tools/dependency_notices.py`. |
 | `libjpeg-turbo` | Check that `set(VERSION ...)` in `libjpeg-turbo/CMakeLists.txt`, `LICENSE.md`, and `README.ijg` still exist in `turbojpeg-sys`, verify `IJG and BSD-3-Clause and Zlib` matches `LICENSE.md`, and check the IJG attribution sentence in `DEPENDENCIES.md`. |
 
-When changing `RUSTUP_TOOLCHAIN` in `docker/host.Dockerfile`, verify that `rust_notices` in `dependencies.json` (copied from `share/doc/rust` under `rustc --print sysroot`) remains populated.
+When changing `RUSTUP_TOOLCHAIN` in `docker/host.Dockerfile` or `.github/workflows/release.yml`, verify that `rust_notices` in `dependencies.json` (copied from `share/doc/rust` under `rustc --print sysroot`) remains populated.
 
 ### Verification
 
-See [Building Softsink](docs/building.md) for prerequisites, `SOFTSINK_VERSION`, `HOST_ARCHIVE`, and `DOCKER=podman`. Rebuild and validate all package targets:
+See [Building Softsink](docs/building.md) for prerequisites, `SOFTSINK_VERSION`, `HOST_ARCHIVE`, and `DOCKER=podman`. Rebuild and validate the Linux packages:
 
 ```sh
 just check-package-host-tar
@@ -81,6 +81,8 @@ unset HOST_ARCHIVE
 just DEB_DISTRIBUTION=trixie check-package-deb
 ```
 
+`tools/check_release_archive.py <artifact> <version>` validates the Linux tar and macOS zip. macOS packages are built and checked only on macOS or in `.github/workflows/release.yml`.
+
 ## Documentation packaging
 
-`tools/package_host.py` copies `README.md` and `docs/` into release archives, and `tools/check_release_archive.py` checks the exact `DOCUMENTS` set. Keep `DOCUMENTS` in `tools/check_release_archive.py` aligned whenever files are added to or removed from `docs/`.
+`tools/package_host.py` and `tools/package_macos.py` copy `README.md` and `docs/` into release packages, and `tools/check_release_archive.py` checks the exact `DOCUMENTS` set. Keep `DOCUMENTS` in `tools/check_release_archive.py` aligned whenever files are added to or removed from `docs/`.

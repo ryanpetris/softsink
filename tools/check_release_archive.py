@@ -1,8 +1,11 @@
-"""Check the portable archive before extracting it for native packaging."""
+"""Check release archive contents."""
 import hashlib
-from pathlib import PurePosixPath
+import json
+from pathlib import Path, PurePosixPath
+import plistlib
 import sys
 import tarfile
+import zipfile
 
 DOCUMENTS = {"README.md", "docs/building.md", "docs/installation.md",
              "docs/usage.md", "DEPENDENCIES.md", "dependencies.json", "VERSION"}
@@ -48,6 +51,79 @@ def check(path, version):
         return int(files["VERSION"].mtime)
 
 
+def check_notices(archive, prefix, files, target):
+    inventory = json.loads(archive.read(prefix + "dependencies.json"))
+    components = inventory["bundled"]
+    crates = inventory["crates"]
+    rust = inventory["rust_notices"]
+    bundled = {component["name"] for component in components}
+    if (inventory["target"] != target or not crates or not rust
+            or bundled != {"Inter", "Phosphor Icons", "libjpeg-turbo"}):
+        raise ValueError("Incomplete dependency inventory or incorrect target")
+    notices = list(rust)
+    for component in crates + components:
+        if not component["notices"]:
+            raise ValueError(f"Missing dependency notice: {component['name']}")
+        notices.extend(component["notices"])
+    if {name for name in files if name.startswith("notices/")} != {notice["file"] for notice in notices}:
+        raise ValueError("Archive notice files do not match the dependency inventory")
+    for notice in notices:
+        name = notice["file"]
+        if hashlib.sha256(archive.read(prefix + name)).hexdigest() != notice["sha256"]:
+            raise ValueError(f"Incorrect notice contents: {name}")
+
+
+def check_zip(path, version):
+    with zipfile.ZipFile(path) as archive:
+        members = archive.infolist()
+        if len({member.filename for member in members}) != len(members):
+            raise ValueError("Duplicate archive member names")
+        names = {member.filename for member in members if not member.is_dir()}
+        required = DOCUMENTS | {"LICENSE"}
+        if path.stem.endswith("-macos-arm64"):
+            prefix, target = f"softsink-{version}-macos-arm64/", "aarch64-apple-darwin"
+            bundle = "Softsink.app/Contents/"
+            binary = prefix + bundle + "MacOS/softsink"
+            required |= {bundle + "Resources/Softsink.icns", bundle + "_CodeSignature/CodeResources"}
+            info = plistlib.loads(archive.read(prefix + bundle + "Info.plist"))
+            if info["CFBundleExecutable"] != "softsink" or info["CFBundleVersion"] != version:
+                raise ValueError("Incorrect macOS bundle executable or version")
+            with archive.open(binary) as stream:
+                header = stream.read(16)
+            mh_execute = b"\x02\x00\x00\x00"
+            filetype = header[12:16]
+            mode = archive.getinfo(binary).external_attr >> 16
+            if (header[:8] != b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01" or filetype != mh_execute
+                    or not mode & 0o111):
+                raise ValueError("Expected an executable macOS arm64 binary")
+        else:
+            raise ValueError(f"Unknown release archive: {path.name}")
+
+        files = {name.removeprefix(prefix) for name in names if name.startswith(prefix)}
+        required.add("SHA256SUMS")
+        if len(files) != len(names):
+            raise ValueError("Unexpected files outside the archive root")
+        if not required <= files:
+            raise ValueError(f"Missing archive files: {sorted(required - files)}")
+        docs = {name for name in files if name.startswith("docs/")}
+        if docs != {name for name in DOCUMENTS if name.startswith("docs/")}:
+            raise ValueError("Unexpected documentation files in the archive")
+        check_notices(archive, prefix, files, target)
+        if archive.read(prefix + "VERSION") != version.encode("ascii") + b"\n":
+            raise ValueError("Archive version does not match SOFTSINK_VERSION")
+        checksums = sorted(
+            f"{hashlib.sha256(archive.read(prefix + name)).hexdigest()}  ./{name}"
+            for name in files - {"SHA256SUMS"}
+        )
+        if sorted(archive.read(prefix + "SHA256SUMS").decode("utf-8").splitlines()) != checksums:
+            raise ValueError("Archive checksums do not match its payload")
+    print(f"Checked {path.name}")
+
+
 if __name__ == "__main__":
     archive, version = sys.argv[1:]
-    print(check(archive, version))
+    path = Path(archive)
+    if path.suffix == ".zip":
+        check_zip(path, version)
+    else:
+        print(check(path, version))

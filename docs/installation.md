@@ -1,8 +1,15 @@
 # Installation
 
-Linux x86-64 packages, a portable tar archive, and a `SHA256SUMS` checksum file are published on the [latest release](https://github.com/ryanpetris/softsink/releases/latest) page.
+Packages, archives, and a `SHA256SUMS` checksum file are published on the [latest release](https://github.com/ryanpetris/softsink/releases/latest) page.
 
-## Distribution Packages
+Supported platforms:
+
+- **Linux**: x86-64.
+- **macOS**: macOS 13 or newer on Apple Silicon.
+
+## Linux
+
+### Distribution Packages
 
 Native packages target Linux x86-64 systems:
 
@@ -24,22 +31,34 @@ sudo apt install ./softsink_*resolute_amd64.deb
 
 Distribution packages install `softsink` on your `PATH`, add an application menu entry and icons, install documentation and third-party notices, and pull in runtime library dependencies. To upgrade, download the newer package and run the same command; saved settings are preserved.
 
-## Portable Tar Archive
+### Portable Tar Archive
 
 `softsink-<version>-linux-amd64.tar.gz` contains the `softsink` executable (Ubuntu 26.04 glibc 2.43 baseline), desktop entry, icons, documentation, checksums, and third-party notices.
 
 Extract the archive, ensure the [runtime requirements](#runtime-requirements) are installed on your distribution, and run `./softsink` from the extracted directory.
 
-## Runtime Requirements
+### Runtime Requirements
 
-Softsink runs on Linux only and requires:
+Softsink on Linux requires:
 
 - **Graphics and Wayland**: The Vulkan loader and a Vulkan driver whose Wayland surface supports mailbox presentation, opaque and pre-multiplied composite alpha, and `Bgra8Unorm` or `Rgba8Unorm`.
 - **Client libraries**: Wayland (`libwayland-client`), `libxkbcommon`, PipeWire (`libpipewire-0.3`), and ALSA (`libasound`).
 - **Audio passthrough**: A running PipeWire server with its ALSA plugin (`pipewire-audio` on Arch Linux) and WirePlumber to expose ALSA devices. This applies to both distribution packages and the portable archive.
 
-## Launching
+### Launching
 
 Open **Softsink** from your application menu or run `softsink` from a terminal. The only command-line option is `--version`, which prints the build version.
+
+## macOS
+
+Download `softsink-<version>-macos-arm64.zip` from the latest release, unzip it, and move `Softsink.app` to `Applications`.
+
+The app is ad-hoc signed and not notarized, so macOS blocks the first launch. After attempting to open it, open **System Settings > Privacy & Security** and choose **Open Anyway**, or remove the quarantine attribute from a terminal:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Softsink.app
+```
+
+macOS asks for camera and microphone access on first use. If either permission is denied, there is no video or no audio; turn access back on under **System Settings > Privacy & Security > Camera** or **Microphone**.
 
 See [Using Softsink](usage.md) for controls, capture modes, scaling, audio passthrough, and the stats overlay.
