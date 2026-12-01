@@ -1,9 +1,10 @@
-use crate::uvc::{BulkPayload, Endpoint, Frames, MAX_ISO_PACKETS, QueueSize};
+use crate::uvc::{Endpoint, MAX_ISO_PACKETS, QueueSize};
 use std::ffi::c_void;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::ptr;
+use std::sync::Arc;
 use std::time::Duration;
 
 const USB: u32 = b'U' as u32;
@@ -66,21 +67,28 @@ fn result(n: i32) -> io::Result<usize> {
 
 pub fn control(
     file: &File,
-    interface: u8,
-    selector: u8,
+    kind: u8,
     request: u8,
+    value: u16,
+    index: u16,
     data: &mut [u8],
 ) -> io::Result<usize> {
     let mut ctl = Control {
-        kind: (request & 0x80) | 0x21,
+        kind,
         request,
-        value: u16::from(selector) << 8,
-        index: interface.into(),
+        value,
+        index,
         length: data.len() as u16,
         timeout: 1000,
         data: data.as_mut_ptr(),
     };
     result(unsafe { libc::ioctl(file.as_raw_fd(), libc::_IOWR::<Control>(USB, 0), &mut ctl) })
+}
+
+pub fn microframes(file: &File) -> io::Result<bool> {
+    // USBDEVFS_GET_SPEED returns USB_SPEED_HIGH (3) or a later speed for microframes.
+    result(unsafe { libc::ioctl(file.as_raw_fd(), libc::_IO(USB, 31)) })
+        .map(|speed| speed == 3 || speed >= 5)
 }
 
 pub fn alternate(file: &File, interface: u8, alt: u8) -> io::Result<()> {
@@ -117,14 +125,14 @@ fn interface_ioctl(file: &File, request: i32, id: u8) -> io::Result<()> {
     Ok(())
 }
 
-pub struct VideoInterfaces {
+pub struct Interfaces {
     pub file: File,
     claimed: Vec<u8>,
 }
 
-impl VideoInterfaces {
+impl Interfaces {
     pub fn claim(file: File, control: Option<u8>, stream: u8) -> io::Result<Self> {
-        let mut video = Self {
+        let mut interfaces = Self {
             file,
             claimed: Vec::new(),
         };
@@ -133,24 +141,24 @@ impl VideoInterfaces {
             .into_iter()
             .chain([stream])
         {
-            let claim = || interface_ioctl(&video.file, libc::_IOR::<u32>(USB, 15), id);
+            let claim = || interface_ioctl(&interfaces.file, libc::_IOR::<u32>(USB, 15), id);
             if let Err(e) = claim() {
                 if e.raw_os_error() != Some(libc::EBUSY) {
                     return Err(e);
                 }
-                driver_ioctl(&video.file, id, libc::_IO(USB, 22))?;
+                driver_ioctl(&interfaces.file, id, libc::_IO(USB, 22))?;
                 if let Err(e) = claim() {
-                    let _ = driver_ioctl(&video.file, id, libc::_IO(USB, 23));
+                    let _ = driver_ioctl(&interfaces.file, id, libc::_IO(USB, 23));
                     return Err(e);
                 }
             }
-            video.claimed.push(id);
+            interfaces.claimed.push(id);
         }
-        Ok(video)
+        Ok(interfaces)
     }
 }
 
-impl Drop for VideoInterfaces {
+impl Drop for Interfaces {
     fn drop(&mut self) {
         // Release streaming first so the control driver can bind its whole function.
         for &id in self.claimed.iter().rev() {
@@ -162,38 +170,60 @@ impl Drop for VideoInterfaces {
 }
 
 pub struct Queue {
-    // Closing the last usbfs file cancels all outstanding URBs. Field order
-    // keeps their request and data buffers alive until close returns.
-    video: VideoInterfaces,
+    interfaces: Arc<Interfaces>,
     transfers: Vec<Transfer>,
     ep: Endpoint,
-    bulk: Option<BulkPayload>,
+}
+
+pub struct Completion<'a> {
+    transfer: &'a Transfer,
+    capacity: usize,
+}
+
+impl Completion<'_> {
+    pub fn status(&self) -> i32 {
+        self.transfer.request.urb.status
+    }
+
+    pub fn bulk(&self) -> Option<(&[u8], bool)> {
+        let bytes = &self.transfer.bytes;
+        let data = bytes.get(..self.transfer.request.urb.actual as usize)?;
+        Some((data, data.len() < bytes.len()))
+    }
+
+    pub fn packets(&self) -> impl Iterator<Item = Option<&[u8]>> {
+        self.transfer
+            .request
+            .packets
+            .iter()
+            .zip(self.transfer.bytes.chunks_exact(self.capacity))
+            .map(|(descriptor, slot)| {
+                if descriptor.status == 0 {
+                    slot.get(..descriptor.actual as usize)
+                } else {
+                    None
+                }
+            })
+    }
 }
 
 impl Queue {
     pub fn start(
-        video: VideoInterfaces,
+        interfaces: Arc<Interfaces>,
         ep: Endpoint,
-        payload: usize,
+        size: QueueSize,
         active: impl Fn() -> bool,
-    ) -> io::Result<Option<Self>> {
-        if !active() {
-            return Ok(None);
-        }
-        if !ep.bulk || ep.alt != 0 {
-            alternate(&video.file, ep.interface, ep.alt)?;
-        }
+    ) -> io::Result<Self> {
         let mut queue = Self {
-            video,
+            interfaces,
             transfers: Vec::new(),
             ep,
-            bulk: ep.bulk.then(|| BulkPayload::new(payload)),
         };
-        if let Err(e) = queue.fill(ep.queue_size(payload), active) {
+        if let Err(e) = queue.fill(size, active) {
             let _ = queue.stop();
             return Err(e);
         }
-        Ok(Some(queue))
+        Ok(queue)
     }
 
     fn fill(&mut self, size: QueueSize, active: impl Fn() -> bool) -> io::Result<()> {
@@ -220,7 +250,7 @@ impl Queue {
                 });
             }
             let mut transfer = Transfer { request, bytes };
-            Self::submit(&self.video.file, &mut transfer)?;
+            Self::submit(&self.interfaces.file, &mut transfer)?;
             let submitted = transfer.bytes.len();
             self.transfers.push(transfer);
             Ok(submitted)
@@ -261,9 +291,13 @@ impl Queue {
         }
     }
 
-    pub fn read(&mut self, timeout: Duration, frames: &mut Frames) -> io::Result<()> {
+    pub fn read(
+        &mut self,
+        timeout: Duration,
+        mut complete: impl FnMut(Completion<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut poll = libc::pollfd {
-            fd: self.video.file.as_raw_fd(),
+            fd: self.interfaces.file.as_raw_fd(),
             events: libc::POLLOUT,
             revents: 0,
         };
@@ -286,12 +320,19 @@ impl Queue {
             let mut done: *mut Urb = ptr::null_mut();
             match result(unsafe {
                 libc::ioctl(
-                    self.video.file.as_raw_fd(),
+                    self.interfaces.file.as_raw_fd(),
                     libc::_IOW::<*mut Urb>(USB, 13),
                     &mut done,
                 )
             }) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    break;
+                }
                 result => result?,
             };
             let index = self
@@ -300,34 +341,12 @@ impl Queue {
                 .position(|t| ptr::eq(&t.request.urb, done))
                 .ok_or_else(|| io::Error::other("Unknown USB request"))?;
             let transfer = &mut self.transfers[index];
-            let request = &transfer.request;
-            if request.urb.status != 0 && (self.ep.bulk || request.urb.status != -libc::EXDEV) {
-                return Err(io::Error::from_raw_os_error(-request.urb.status));
-            }
-            let now = super::monotonic_now();
-            if let Some(bulk) = &mut self.bulk {
-                if let Some(data) = transfer.bytes.get(..request.urb.actual as usize) {
-                    bulk.transfer(data, data.len() < transfer.bytes.len(), frames, now);
-                } else {
-                    frames.lost_packet();
-                }
-            } else {
-                for (descriptor, slot) in request
-                    .packets
-                    .iter()
-                    .zip(transfer.bytes.chunks_exact(self.ep.capacity))
-                {
-                    if descriptor.status == 0
-                        && let Some(data) = slot.get(..descriptor.actual as usize)
-                    {
-                        frames.packet(data, now);
-                    } else {
-                        frames.lost_packet();
-                    }
-                }
-            }
+            complete(Completion {
+                transfer,
+                capacity: self.ep.capacity,
+            })?;
             let length = transfer.bytes.len();
-            if let Err(e) = Self::submit(&self.video.file, transfer) {
+            if let Err(e) = Self::submit(&self.interfaces.file, transfer) {
                 if e.raw_os_error() == Some(libc::ENOMEM) && self.transfers.len() > 1 {
                     self.transfers.swap_remove(index);
                     continue;
@@ -349,7 +368,7 @@ impl Queue {
     }
 
     pub fn stop(self) -> io::Result<()> {
-        let file = &self.video.file;
+        let file = &self.interfaces.file;
         if !self.ep.bulk {
             return alternate(file, self.ep.interface, 0);
         }

@@ -1,11 +1,11 @@
-use super::{usbfs, with_activity};
+use super::{open_usb, usbfs, with_activity};
 use crate::capture::{Captured, Mode, Source};
 use crate::decode::{Color, Layout};
-use crate::uvc::{Descriptors, Frames};
-use jni::objects::{JIntArray, JObjectArray, JString};
+use crate::uvc::{BulkPayload, Descriptors, Frames};
+use jni::objects::{JObjectArray, JString};
 use std::fs::File;
-use std::io::{self, Read, Seek};
-use std::os::fd::FromRawFd;
+use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub fn devices() -> Vec<Source> {
@@ -40,34 +40,10 @@ pub struct Device {
 }
 
 pub fn open(source: &Source) -> io::Result<Device> {
-    let [fd, config] = with_activity(|env, activity| {
-        let id = env.new_string(&source.id)?;
-        let value = env
-            .call_method(
-                activity,
-                jni::jni_str!("openVideo"),
-                jni::jni_sig!("(Ljava/lang/String;)[I"),
-                &[(&id).into()],
-            )?
-            .l()?;
-        let mut opened = [-1, 0];
-        if !value.is_null() {
-            env.cast_local::<JIntArray>(value)?
-                .get_region(env, 0, &mut opened)?;
-        }
-        Ok(opened)
-    })?;
-    if fd < 0 {
-        return Err(io::Error::other("USB permission or device unavailable"));
-    }
-    // The Java method detaches ownership of the duplicate to this caller.
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    file.rewind()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    let (file, bytes, config) = open_usb(source, jni::jni_str!("openVideo"))?;
     Ok(Device {
         file,
-        descriptors: Descriptors::parse(&bytes, config as u8),
+        descriptors: Descriptors::parse(&bytes, config),
     })
 }
 
@@ -110,20 +86,24 @@ impl Device {
             .find(|f| f.mode == requested)
             .ok_or_else(|| io::Error::other("Unknown capture mode"))?;
         let interface = format.interface;
-        let video = usbfs::VideoInterfaces::claim(
-            file,
-            descriptors.control_interface(interface),
-            interface,
-        )?;
+        let video =
+            usbfs::Interfaces::claim(file, descriptors.control_interface(interface), interface)?;
         // Selecting the zero-bandwidth setting before negotiation resets the
         // streaming endpoints on the host and the device. Without it, some
         // devices fail the first bulk transfer after the app starts.
         usbfs::alternate(&video.file, interface, 0)?;
-        let control = |selector, request, data: &mut [u8]| {
+        let control = |selector: u8, request, data: &mut [u8]| {
             if !active() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            usbfs::control(&video.file, interface, selector, request, data)
+            usbfs::control(
+                &video.file,
+                (request & 0x80) | 0x21,
+                request,
+                u16::from(selector) << 8,
+                interface.into(),
+                data,
+            )
         };
         let mut len = [0; 2];
         let size = match control(1, 0x85, &mut len) {
@@ -146,10 +126,19 @@ impl Device {
         if control(2, 1, &mut probe)? != size {
             return Err(io::Error::other("Short UVC commit"));
         }
-        let Some(queue) = usbfs::Queue::start(video, negotiated.ep, negotiated.payload, active)?
-        else {
+        if !active() {
             return Ok(None);
-        };
+        }
+        let ep = negotiated.ep;
+        if !ep.bulk || ep.alt != 0 {
+            usbfs::alternate(&video.file, ep.interface, ep.alt)?;
+        }
+        let queue = usbfs::Queue::start(
+            Arc::new(video),
+            ep,
+            ep.queue_size(negotiated.payload),
+            active,
+        )?;
         let mode = negotiated.format.mode;
         Ok(Some(Stream {
             mode,
@@ -157,6 +146,7 @@ impl Device {
             color: negotiated.format.color(),
             queue,
             frames: Frames::new(mode.pixel, negotiated.frame_bytes),
+            bulk: ep.bulk.then(|| BulkPayload::new(negotiated.payload)),
         }))
     }
 }
@@ -167,6 +157,7 @@ pub struct Stream {
     pub raw_layout: Option<Layout>,
     queue: usbfs::Queue,
     frames: Frames,
+    bulk: Option<BulkPayload>,
 }
 
 impl Stream {
@@ -176,7 +167,29 @@ impl Stream {
         destination: impl FnOnce() -> &'a mut Vec<u8>,
     ) -> io::Result<Option<Captured>> {
         self.frames.ready.clear();
-        self.queue.read(timeout, &mut self.frames)?;
+        self.queue.read(timeout, |transfer| {
+            let status = transfer.status();
+            if status != 0 && (self.bulk.is_some() || status != -libc::EXDEV) {
+                return Err(io::Error::from_raw_os_error(-status));
+            }
+            let now = super::monotonic_now();
+            if let Some(bulk) = &mut self.bulk {
+                if let Some((data, short)) = transfer.bulk() {
+                    bulk.transfer(data, short, &mut self.frames, now);
+                } else {
+                    self.frames.lost_packet();
+                }
+            } else {
+                for packet in transfer.packets() {
+                    if let Some(data) = packet {
+                        self.frames.packet(data, now);
+                    } else {
+                        self.frames.lost_packet();
+                    }
+                }
+            }
+            Ok(())
+        })?;
         if self.frames.ready.is_empty() {
             return Ok(None);
         }

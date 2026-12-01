@@ -5,8 +5,12 @@ pub(crate) mod inhibit;
 mod usbfs;
 
 use android_activity::AndroidApp;
+use jni::objects::JIntArray;
+use jni::strings::JNIStr;
 use jni::{Env, JavaVM, objects::JObject, refs::Global};
-use std::io;
+use std::fs::File;
+use std::io::{self, Read, Seek};
+use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -17,7 +21,7 @@ use winit::platform::android::EventLoopBuilderExtAndroid;
 use winit::window::{Fullscreen, Window, WindowAttributes};
 
 use super::Shell;
-use crate::capture::Event;
+use crate::capture::{Event, Source};
 
 pub const SHELL: Shell = Shell::Mobile;
 pub const PRESENT_MODE: wgpu::PresentMode = wgpu::PresentMode::Mailbox;
@@ -82,6 +86,35 @@ fn with_activity<T>(
         f(env, &activity)
     })
     .map_err(io::Error::other)
+}
+
+fn open_usb(source: &Source, method: &JNIStr) -> io::Result<(File, Vec<u8>, u8)> {
+    let [fd, config] = with_activity(|env, activity| {
+        let id = env.new_string(&source.id)?;
+        let value = env
+            .call_method(
+                activity,
+                method,
+                jni::jni_sig!("(Ljava/lang/String;)[I"),
+                &[(&id).into()],
+            )?
+            .l()?;
+        let mut opened = [-1, 0];
+        if !value.is_null() {
+            env.cast_local::<JIntArray>(value)?
+                .get_region(env, 0, &mut opened)?;
+        }
+        Ok(opened)
+    })?;
+    if fd < 0 {
+        return Err(io::Error::other("USB permission or device unavailable"));
+    }
+    // Java detaches ownership of the duplicate to this caller.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok((file, bytes, config as u8))
 }
 
 fn foreground_session() -> i32 {

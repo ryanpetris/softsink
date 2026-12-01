@@ -40,6 +40,7 @@ pub struct Endpoint {
 
 pub const MAX_ISO_PACKETS: usize = 32;
 
+#[derive(Clone, Copy)]
 pub struct QueueSize {
     pub transfer_bytes: usize,
     pub total_bytes: usize,
@@ -143,29 +144,35 @@ fn frame_intervals(desc: &[u8]) -> Vec<u32> {
     intervals
 }
 
+pub fn configuration(mut bytes: &[u8], active_config: u8) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let len = usize::from(*bytes.first()?);
+        if len < 2 || len > bytes.len() {
+            return None;
+        }
+        let (descriptor, rest) = bytes.split_at(len);
+        bytes = rest;
+        Some(descriptor)
+    })
+    .skip_while(move |desc| desc[1] != 2 || desc.get(5) != Some(&active_config))
+    .skip(1)
+    .take_while(|desc| desc[1] != 2)
+}
+
 impl Descriptors {
-    pub fn parse(mut bytes: &[u8], active_config: u8) -> Self {
+    pub fn parse(bytes: &[u8], active_config: u8) -> Self {
         let mut parsed = Self::default();
         let (mut interface, mut alt, mut video_subclass) = (0, 0, 0);
-        let mut config = false;
         let mut input = false;
         let mut pixel = None;
         let mut format = 0;
         let mut first_frame = 0;
         let mut streaming_endpoints = Vec::new();
         let mut companion = None;
-        while bytes.len() >= 2 {
-            let len = usize::from(bytes[0]);
-            if len < 2 || len > bytes.len() {
-                break;
-            }
-            let (desc, rest) = bytes.split_at(len);
-            bytes = rest;
+        for desc in configuration(bytes, active_config) {
+            let len = desc.len();
             let previous = companion.take();
             match desc[1] {
-                2 if config => break,
-                2 => config = desc.get(5) == Some(&active_config),
-                _ if !config => continue,
                 4 if len >= 9 => {
                     interface = desc[2];
                     alt = desc[3];

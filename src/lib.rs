@@ -7,6 +7,8 @@ mod platform;
 mod render;
 mod scale;
 mod settings;
+#[cfg(any(target_os = "android", test))]
+mod uac;
 mod ui;
 #[cfg(any(target_os = "android", test))]
 mod uvc;

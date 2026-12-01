@@ -8,8 +8,6 @@ import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.hardware.usb.*;
-import android.media.AudioDeviceInfo;
-import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Build;
@@ -19,7 +17,6 @@ import android.view.WindowManager;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import java.io.*;
-import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 public final class SoftsinkActivity extends NativeActivity {
@@ -57,11 +54,9 @@ public final class SoftsinkActivity extends NativeActivity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         hideBars();
-        ArrayList<String> missing = new ArrayList<>();
-        for (String permission : new String[]{Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO}) {
-            if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) missing.add(permission);
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
         }
-        if (!missing.isEmpty()) requestPermissions(missing.toArray(new String[0]), 1);
     }
 
     @SuppressWarnings("deprecation")
@@ -112,39 +107,9 @@ public final class SoftsinkActivity extends NativeActivity {
         return result.toArray(new String[0]);
     }
 
-    public int audioInput(String id) {
-        Map<String, UsbDevice> devices = getSystemService(UsbManager.class).getDeviceList();
-        UsbDevice device = devices.get(id);
-        if (device == null || !hasAudioCapture(device)) return -1;
-        String product = device.getProductName();
-        String shortName = product;
-        if (product != null) {
-            byte[] bytes = product.getBytes(StandardCharsets.UTF_8);
-            shortName = new String(bytes, 0, Math.min(31, bytes.length), StandardCharsets.UTF_8).trim();
-            product = product.trim();
-        }
-        boolean onlyCapture = true;
-        boolean matchName = product != null && !product.isEmpty();
-        for (UsbDevice other : devices.values()) {
-            if (other.equals(device) || !hasAudioCapture(other)) continue;
-            onlyCapture = false;
-            String otherProduct = other.getProductName();
-            if (otherProduct != null && otherProduct.trim().equals(product)) matchName = false;
-        }
-        int count = 0, only = -1;
-        for (AudioDeviceInfo input : getSystemService(AudioManager.class).getDevices(AudioManager.GET_DEVICES_INPUTS)) {
-            if (input.getType() != AudioDeviceInfo.TYPE_USB_DEVICE
-                    && input.getType() != AudioDeviceInfo.TYPE_USB_HEADSET) continue;
-            String name = input.getProductName().toString().trim();
-            if (matchName) {
-                if (name.equals(product)) return input.getId();
-                if (name.startsWith("USB-Audio - ")) name = name.substring("USB-Audio - ".length()).trim();
-                if (name.equals(product) || name.equals(shortName)) return input.getId();
-            }
-            count++;
-            only = input.getId();
-        }
-        return count == 1 && onlyCapture ? only : -1;
+    public boolean hasAudioCapture(String id) {
+        UsbDevice device = getSystemService(UsbManager.class).getDeviceList().get(id);
+        return device != null && hasAudioCapture(device);
     }
 
     private static boolean hasAudioCapture(UsbDevice device) {
@@ -152,23 +117,30 @@ public final class SoftsinkActivity extends NativeActivity {
             UsbInterface iface = device.getInterface(i);
             if (iface.getInterfaceClass() != UsbConstants.USB_CLASS_AUDIO
                     || iface.getInterfaceSubclass() != 2) continue;
-            boolean isoIn = false, hasOut = false;
             for (int j = 0; j < iface.getEndpointCount(); ++j) {
                 UsbEndpoint ep = iface.getEndpoint(j);
-                // Playback can have an IN endpoint for clock feedback.
-                if (ep.getDirection() == UsbConstants.USB_DIR_OUT) hasOut = true;
-                else if (ep.getType() == UsbConstants.USB_ENDPOINT_XFER_ISOC) isoIn = true;
+                int usage = ep.getAttributes() & 0x30;
+                if (ep.getDirection() == UsbConstants.USB_DIR_IN
+                        && ep.getType() == UsbConstants.USB_ENDPOINT_XFER_ISOC
+                        && (usage == 0 || usage == 0x20)) return true;
             }
-            if (isoIn && !hasOut) return true;
         }
         return false;
     }
 
-    public synchronized int[] openVideo(String id) throws IOException {
+    public int[] openVideo(String id) throws IOException {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return null;
+        return openUsb(id);
+    }
+
+    public int[] openAudio(String id) throws IOException {
+        return openUsb(id);
+    }
+
+    private synchronized int[] openUsb(String id) throws IOException {
         UsbManager manager = getSystemService(UsbManager.class);
         UsbDevice device = manager.getDeviceList().get(id);
-        if (device == null || checkSelfPermission(Manifest.permission.CAMERA)
-                != PackageManager.PERMISSION_GRANTED) return null;
+        if (device == null) return null;
         if (!manager.hasPermission(device)) {
             if (requested.add(id)) {
                 Intent intent = new Intent("dev.petris.softsink.USB_PERMISSION").setPackage(getPackageName());

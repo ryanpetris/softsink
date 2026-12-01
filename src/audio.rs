@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use audioadapter_buffers::direct::InterleavedSlice;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, Device, ErrorKind, Host, Stream, StreamConfig, SupportedBufferSize};
+use cpal::{BufferSize, ErrorKind, Host, Stream, StreamConfig, SupportedBufferSize};
 use rtrb::RingBuffer;
 use rubato::{
     Adjustable, Async, FixedAsync, Resampler, Resizable, SincInterpolationParameters,
@@ -18,7 +18,15 @@ use rubato::{
 };
 
 use crate::capture::Source;
+#[cfg(target_os = "android")]
+use crate::platform::audio::{Input as CaptureInput, Stream as CaptureStream};
 use crate::platform::audio::{InputLevel, has_sound_card, paired_input};
+
+#[cfg(not(target_os = "android"))]
+type CaptureInput = cpal::Device;
+#[cfg(not(target_os = "android"))]
+type CaptureStream = Stream;
+type Streams = (CaptureStream, Stream);
 
 const BUFFER_FRAMES: usize = 256;
 // A larger cushion tolerates more scheduling jitter at the cost of audio latency.
@@ -111,6 +119,8 @@ enum Message {
     Level(f32),
     /// A mute state for the paired input.
     Mute(bool),
+    #[cfg(target_os = "android")]
+    Quit,
 }
 
 /// The playback volume and mute. Where the paired input has a recording
@@ -125,21 +135,28 @@ pub struct Audio {
     gain: Arc<Gain>,
     current: Request,
     requests: Sender<Message>,
+    #[cfg(target_os = "android")]
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Audio {
     pub fn new(volume: f32, muted: bool) -> io::Result<Self> {
         let (requests, receiver) = mpsc::channel();
+        let gain = Arc::new(Gain::default());
+        let worker_gain = Arc::clone(&gain);
+        let worker = std::thread::Builder::new()
+            .name("audio".into())
+            .spawn(move || run(receiver, worker_gain))?;
         let audio = Self {
-            gain: Arc::new(Gain::default()),
+            gain,
             current: None,
             requests,
+            #[cfg(target_os = "android")]
+            worker: Some(worker),
         };
+        #[cfg(not(target_os = "android"))]
+        drop(worker);
         audio.set_gain(volume, muted);
-        let gain = Arc::clone(&audio.gain);
-        std::thread::Builder::new()
-            .name("audio".into())
-            .spawn(move || run(receiver, gain))?;
         Ok(audio)
     }
 
@@ -220,13 +237,18 @@ impl Audio {
 impl Drop for Audio {
     fn drop(&mut self) {
         self.select(None);
+        #[cfg(target_os = "android")]
+        if let Some(worker) = self.worker.take() {
+            let _ = self.requests.send(Message::Quit);
+            let _ = worker.join();
+        }
     }
 }
 
 /// Scales per-channel levels so the loudest becomes `target`, keeping the
 /// balance between channels, as system sound settings do. Channels all at
 /// zero take `target` each.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", test))]
 pub(crate) fn rescale(levels: &[f32], target: f32) -> Vec<f32> {
     let loudest = levels.iter().copied().fold(0.0, f32::max);
     levels
@@ -243,11 +265,11 @@ pub(crate) fn rescale(levels: &[f32], target: f32) -> Vec<f32> {
 
 /// The balance between an input's channels at its last level above zero,
 /// so turning the level down to zero and back up restores it.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", test))]
 #[derive(Default)]
 pub(crate) struct Balance(std::cell::RefCell<Vec<f32>>);
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", test))]
 impl Balance {
     /// Scales `levels` so the loudest becomes `target`, using the last
     /// balance above zero when every level is zero.
@@ -275,7 +297,7 @@ fn unit(volume: f32) -> f32 {
 fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
     let mut current: Option<(Source, Arc<Session>, Sender<Message>)> = None;
     // The open streams, and when they opened until they first play.
-    let mut playing: Option<((Stream, Stream), Option<Instant>)> = None;
+    let mut playing: Option<(Streams, Option<Instant>)> = None;
     // The paired input's own recording level and mute, polled so the
     // controls follow changes made outside Softsink. A read soon after an
     // edit can predate the edit, so polls wait a moment after one.
@@ -300,6 +322,8 @@ fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
             session.show(Some(level));
         }
         match message {
+            #[cfg(target_os = "android")]
+            Ok(Message::Quit) => return,
             Ok(Message::Select(selected)) => {
                 playing = None;
                 level = None;
@@ -331,6 +355,11 @@ fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
                 {
                     if session.stopped() {
                         playing = None;
+                        #[cfg(target_os = "android")]
+                        {
+                            level = None;
+                            session.show(None);
+                        }
                         if session.failed.load(Relaxed) {
                             session.unavailable.store(true, Relaxed);
                         }
@@ -400,45 +429,79 @@ fn stream_error(
     wake: Sender<Message>,
 ) -> impl FnMut(cpal::Error) {
     move |error| {
-        if !session.stopped()
-            && matches!(
-                error.kind(),
-                ErrorKind::DeviceNotAvailable
-                    | ErrorKind::HostUnavailable
-                    | ErrorKind::StreamInvalidated
-                    | ErrorKind::UnsupportedConfig
-            )
-        {
-            session.failed.store(true, Relaxed);
-            if !reported.swap(true, Relaxed) {
-                eprintln!("Audio stopped: {error}");
-            }
-            let _ = wake.send(Message::Failed);
+        if matches!(
+            error.kind(),
+            ErrorKind::DeviceNotAvailable
+                | ErrorKind::HostUnavailable
+                | ErrorKind::StreamInvalidated
+                | ErrorKind::UnsupportedConfig
+        ) {
+            stream_failed(&session, &reported, &wake, error);
+        }
+    }
+}
+
+fn stream_failed(
+    session: &Session,
+    reported: &AtomicBool,
+    wake: &Sender<Message>,
+    error: impl std::fmt::Display,
+) {
+    if !session.cancelled.load(Relaxed) && !session.failed.swap(true, Relaxed) {
+        if !reported.swap(true, Relaxed) {
+            eprintln!("Audio stopped: {error}");
+        }
+        let _ = wake.send(Message::Failed);
+    }
+}
+
+pub(crate) struct CaptureWriter {
+    session: Arc<Session>,
+    block: Arc<AtomicUsize>,
+    producer: rtrb::Producer<[f32; 2]>,
+}
+
+impl CaptureWriter {
+    pub(crate) fn stopped(&self) -> bool {
+        self.session.stopped()
+    }
+
+    pub(crate) fn write(&mut self, frames: impl ExactSizeIterator<Item = [f32; 2]>) {
+        if self.stopped() {
+            return;
+        }
+        self.block.store(frames.len(), Relaxed);
+        let count = frames.len().min(self.producer.slots());
+        if let Ok(chunk) = self.producer.write_chunk_uninit(count) {
+            chunk.fill_from_iter(frames);
         }
     }
 }
 
 fn open(
-    (input, host): (Device, Host),
+    (input, host): (CaptureInput, Host),
     session: &Arc<Session>,
     gain: &Arc<Gain>,
     reported: &Arc<AtomicBool>,
     wake: &Sender<Message>,
     stream_id: usize,
-) -> Result<Option<(Stream, Stream)>, Box<dyn Error>> {
+) -> Result<Option<Streams>, Box<dyn Error>> {
     session.available.store(true, Relaxed);
     let output = host
         .default_output_device()
         .ok_or("No default audio output")?;
+    #[cfg(not(target_os = "android"))]
     let input_config = stream_config(input.default_input_config()?);
-    let output_config = stream_config(output.default_output_config()?);
-    let input_channels = usize::from(input_config.channels);
-    let output_channels = usize::from(output_config.channels);
+    #[cfg(not(target_os = "android"))]
     let input_rate = input_config.sample_rate as usize;
+    #[cfg(target_os = "android")]
+    let input_rate = input.rate as usize;
+    let output_config = stream_config(output.default_output_config()?);
+    let output_channels = usize::from(output_config.channels);
     let base_ratio = f64::from(output_config.sample_rate) / input_rate as f64;
     let target = (input_rate * CUSHION_MS / 1000).max(1);
     // One second holds the reserve for the largest capture block.
-    let (mut producer, mut consumer) = RingBuffer::new(input_rate);
+    let (producer, mut consumer) = RingBuffer::new(input_rate);
     let filter = SincInterpolationParameters::new(96, WindowFunction::BlackmanHarris2);
     let mut resampler = Async::<f32>::new_sinc(
         base_ratio,
@@ -452,26 +515,27 @@ fn open(
     let mut output_frames = vec![[0.0; 2]; resampler.output_frames_max()];
 
     let capture_block = Arc::new(AtomicUsize::new(0));
-    let input_block = Arc::clone(&capture_block);
-    let input_session = Arc::clone(session);
-    let capture = input.build_input_stream(
-        input_config,
-        move |data: &[f32], _| {
-            if input_session.stopped() {
-                return;
-            }
-            let frames = data.chunks_exact(input_channels);
-            input_block.store(frames.len(), Relaxed);
-            let count = frames.len().min(producer.slots());
-            if let Ok(chunk) = producer.write_chunk_uninit(count) {
-                chunk.fill_from_iter(
-                    frames.map(|frame| [frame[0], frame.get(1).copied().unwrap_or(frame[0])]),
+    let writer = CaptureWriter {
+        session: Arc::clone(session),
+        block: Arc::clone(&capture_block),
+        producer,
+    };
+    #[cfg(not(target_os = "android"))]
+    let capture = {
+        let mut writer = writer;
+        let channels = usize::from(input_config.channels);
+        input.build_input_stream(
+            input_config,
+            move |data: &[f32], _| {
+                writer.write(
+                    data.chunks_exact(channels)
+                        .map(|frame| [frame[0], frame.get(1).copied().unwrap_or(frame[0])]),
                 );
-            }
-        },
-        stream_error(Arc::clone(session), Arc::clone(reported), wake.clone()),
-        None,
-    )?;
+            },
+            stream_error(Arc::clone(session), Arc::clone(reported), wake.clone()),
+            None,
+        )?
+    };
 
     let gain = Arc::clone(gain);
     let current_gain = move |session: &Session| {
@@ -571,7 +635,17 @@ fn open(
     if session.stopped() {
         return Ok(None);
     }
+    #[cfg(not(target_os = "android"))]
     capture.play()?;
+    #[cfg(target_os = "android")]
+    let capture = {
+        let session = Arc::clone(session);
+        let reported = Arc::clone(reported);
+        let wake = wake.clone();
+        input.start(writer, move |error| {
+            stream_failed(&session, &reported, &wake, error);
+        })?
+    };
     playback.play()?;
     Ok(Some((capture, playback)))
 }

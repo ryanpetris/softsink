@@ -1,0 +1,761 @@
+use crate::uvc::{Endpoint, MAX_ISO_PACKETS, QueueSize, configuration};
+use std::collections::VecDeque;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Version {
+    One,
+    Two,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RateRange {
+    pub min: u32,
+    pub max: u32,
+    pub step: u32,
+}
+
+impl RateRange {
+    pub fn fixed(rate: u32) -> Self {
+        Self {
+            min: rate,
+            max: rate,
+            step: 0,
+        }
+    }
+
+    fn nearest(self, target: u32, limit: u32) -> Option<u32> {
+        let max = self.max.min(limit);
+        if self.min == 0 || self.min > max {
+            return None;
+        }
+        let offset = target.clamp(self.min, max) - self.min;
+        let step = self.step.max(1);
+        let nearest = (u64::from(offset) + u64::from(step) / 2) / u64::from(step);
+        let last = (max - self.min) / step;
+        Some(self.min + step * nearest.min(u64::from(last)) as u32)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rate {
+    pub capture: u32,
+    pub clock: u32,
+}
+
+fn rate_preference(rate: u32) -> (bool, bool, u32) {
+    (rate != 48_000, rate != 44_100, rate.abs_diff(48_000))
+}
+
+pub struct Format {
+    pub endpoint: Endpoint,
+    pub interval: u8,
+    pub channels: u8,
+    pub sample_bytes: u8,
+    pub bits: u8,
+    pub terminal: u8,
+    pub rates: Vec<RateRange>,
+    pub endpoint_rate_control: bool,
+}
+
+impl Format {
+    fn interval_us(&self, microframes: bool) -> usize {
+        let base = if microframes { 125 } else { 1000 };
+        base << (self.interval - 1)
+    }
+
+    fn frame_bytes(&self) -> usize {
+        usize::from(self.channels) * usize::from(self.sample_bytes)
+    }
+
+    pub fn max_rate(&self, microframes: bool) -> u32 {
+        let frames = self.endpoint.capacity / self.frame_bytes();
+        (frames * 1_000_000 / self.interval_us(microframes)) as u32
+    }
+
+    pub fn rate(
+        &self,
+        ranges: &[RateRange],
+        microframes: bool,
+        (numerator, denominator): (u32, u32),
+    ) -> Option<Rate> {
+        let (num, den) = (u64::from(numerator), u64::from(denominator));
+        let max = u64::from(self.max_rate(microframes));
+        let limit = ((max * den + (den - 1) / 2) / num).min(u64::from(u32::MAX)) as u32;
+        [48_000, 44_100]
+            .into_iter()
+            .flat_map(|preferred| {
+                let source = u64::from(preferred as u32) * den;
+                // Consider both sides of the preferred rate in the clock domain.
+                [source / num, source.div_ceil(num)]
+                    .into_iter()
+                    .flat_map(move |goal| {
+                        ranges.iter().filter_map(move |range| {
+                            let clock = range.nearest(goal.min(u64::from(limit)) as u32, limit)?;
+                            let capture = clock_rate(clock, (numerator, denominator))?;
+                            Some(Rate { capture, clock })
+                        })
+                    })
+            })
+            .min_by_key(|rate| rate_preference(rate.capture))
+    }
+
+    pub fn queue_size(&self, microframes: bool) -> QueueSize {
+        let packets = (4000 / self.interval_us(microframes)).clamp(1, MAX_ISO_PACKETS);
+        let transfer_bytes = packets * self.endpoint.capacity;
+        QueueSize {
+            transfer_bytes,
+            total_bytes: 8 * transfer_bytes,
+        }
+    }
+
+    pub fn pcm<'a>(&self, packet: &'a [u8]) -> impl Iterator<Item = [f32; 2]> + 'a {
+        let sample_bytes = usize::from(self.sample_bytes);
+        let bits = self.bits;
+        let mono = self.channels == 1;
+        packet.chunks_exact(self.frame_bytes()).map(move |frame| {
+            let left = pcm(&frame[..sample_bytes], bits);
+            let right = if mono {
+                left
+            } else {
+                pcm(&frame[sample_bytes..2 * sample_bytes], bits)
+            };
+            [left, right]
+        })
+    }
+}
+
+pub fn clock_rate(rate: u32, (numerator, denominator): (u32, u32)) -> Option<u32> {
+    let den = u64::from(denominator);
+    let rate = (u64::from(rate) * u64::from(numerator) + den / 2) / den;
+    u32::try_from(rate).ok().filter(|&rate| rate != 0)
+}
+
+pub fn choose_format(
+    formats: &[Format],
+    mut rate: impl FnMut(&Format) -> Option<Rate>,
+) -> Option<(usize, Rate)> {
+    formats
+        .iter()
+        .enumerate()
+        .filter_map(|(index, format)| Some((index, rate(format)?)))
+        .min_by_key(|&(index, rate)| {
+            let format = &formats[index];
+            (
+                rate_preference(rate.capture),
+                format.channels != 2,
+                format.bits != 16,
+                format.endpoint.capacity,
+                format.endpoint.alt,
+            )
+        })
+}
+
+pub struct Stream<'a> {
+    pub interface: u8,
+    pub control: Control<'a>,
+    pub formats: Vec<Format>,
+}
+
+pub struct Control<'a> {
+    pub interface: u8,
+    pub version: Version,
+    descriptors: Vec<&'a [u8]>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Feature {
+    pub unit: u8,
+    // Each channel starts with mute and volume bits, including master at index zero.
+    pub channels: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Clock<'a> {
+    Source { writable: bool },
+    Selector(&'a [u8]),
+    Multiplier(u8),
+}
+
+impl<'a> Control<'a> {
+    fn entity(&self, id: u8) -> Option<&'a [u8]> {
+        self.descriptors
+            .iter()
+            .copied()
+            .find(|desc| desc.first().is_some_and(|&len| len >= 4) && desc[2] != 1 && desc[3] == id)
+    }
+
+    fn terminal(&self, id: u8) -> Option<&'a [u8]> {
+        let desc = self.entity(id)?;
+        // An IN stream carries the output terminal's USB streaming signal.
+        (desc.len() >= 9 && desc[2] == 3 && desc[4..6] == [1, 1]).then_some(desc)
+    }
+
+    pub fn terminal_clock(&self, id: u8) -> Option<u8> {
+        (self.version == Version::Two).then_some(*self.terminal(id)?.get(8)?)
+    }
+
+    pub fn clock(&self, id: u8) -> Option<Clock<'a>> {
+        let desc = self.entity(id)?;
+        match desc[2] {
+            0x0a if desc.len() >= 8 && desc[5] & 1 != 0 => Some(Clock::Source {
+                writable: desc[5] & 3 == 3,
+            }),
+            0x0b if desc.len() >= 7 => {
+                Some(Clock::Selector(desc.get(5..5 + usize::from(desc[4]))?))
+            }
+            0x0c if desc.len() >= 7 => Some(Clock::Multiplier(desc[4])),
+            _ => None,
+        }
+    }
+
+    pub fn features(&self, terminal: u8) -> Vec<Feature> {
+        let mut features = Vec::new();
+        let mut pending = VecDeque::from([terminal]);
+        let mut visited = [false; 256];
+        while let Some(id) = pending.pop_front() {
+            if std::mem::replace(&mut visited[usize::from(id)], true) {
+                continue;
+            }
+            let Some(desc) = self.entity(id) else {
+                continue;
+            };
+            if desc[2] == 6
+                && let Some(channels) = feature_channels(desc, self.version)
+            {
+                features.push(Feature { unit: id, channels });
+            }
+            let sources = match (self.version, desc[2]) {
+                (_, 3) => desc.get(7..8),
+                (_, 4 | 5) => pins(desc, 4),
+                (_, 6) => desc.get(4..5),
+                (Version::One, 7 | 8) | (Version::Two, 8 | 9) => pins(desc, 6),
+                (Version::Two, 7) => desc.get(6..7),
+                (Version::Two, 0x0d) => desc.get(4..5),
+                _ => None,
+            };
+            pending.extend(sources.unwrap_or_default());
+        }
+        features
+    }
+}
+
+fn pins(desc: &[u8], offset: usize) -> Option<&[u8]> {
+    let count = usize::from(*desc.get(offset)?);
+    desc.get(offset + 1..offset + 1 + count)
+}
+
+fn feature_channels(desc: &[u8], version: Version) -> Option<Vec<u8>> {
+    let (start, width) = match version {
+        Version::One => (6, usize::from(*desc.get(5)?)),
+        Version::Two => (5, 4),
+    };
+    let controls = desc.get(start..desc.len() - 1)?;
+    if width == 0 || controls.is_empty() || controls.len() % width != 0 {
+        return None;
+    }
+    Some(
+        controls
+            .chunks_exact(width)
+            .map(|control| match version {
+                Version::One => control[0] & 3,
+                // Read-only controls leave their software counterparts available.
+                Version::Two => {
+                    u8::from(control[0] & 3 == 3) | (u8::from(control[0] & 12 == 12) << 1)
+                }
+            })
+            .collect(),
+    )
+}
+
+struct Interface<'a> {
+    number: u8,
+    alt: u8,
+    subclass: u8,
+    version: Option<Version>,
+    descriptors: Vec<&'a [u8]>,
+}
+
+pub fn parse(bytes: &[u8], active_config: u8) -> Option<Stream<'_>> {
+    let mut interfaces: Vec<Interface<'_>> = Vec::new();
+    let mut associations = Vec::new();
+    for desc in configuration(bytes, active_config) {
+        match desc[1] {
+            11 if desc.len() >= 8 => associations.push((desc[2], desc[3])),
+            4 if desc.len() >= 9 => interfaces.push(Interface {
+                number: desc[2],
+                alt: desc[3],
+                subclass: desc[6],
+                version: match (desc[5], desc[7]) {
+                    (1, 0) => Some(Version::One),
+                    (1, 0x20) => Some(Version::Two),
+                    _ => None,
+                },
+                descriptors: Vec::new(),
+            }),
+            4 => break,
+            _ => {
+                if let Some(interface) = interfaces.last_mut() {
+                    interface.descriptors.push(desc);
+                }
+            }
+        }
+    }
+
+    let association = |interface| {
+        associations.iter().position(|&(first, count)| {
+            u8::checked_sub(interface, first).is_some_and(|offset| offset < count)
+        })
+    };
+    let mut first = None;
+    for (index, interface) in interfaces
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.subclass == 2)
+    {
+        if first
+            .as_ref()
+            .is_some_and(|stream: &Stream<'_>| stream.interface != interface.number)
+        {
+            continue;
+        }
+        let Some(version) = interface.version else {
+            continue;
+        };
+        let Some(format) = parse_format(interface, version) else {
+            continue;
+        };
+        if let Some(stream) = &mut first {
+            if stream.control.version == version
+                && stream.control.terminal(format.terminal).is_some()
+            {
+                stream.formats.push(format);
+            }
+            continue;
+        }
+        let matching_control =
+            |ac: &&Interface<'_>| ac.subclass == 1 && ac.version == Some(version);
+        let ac = match version {
+            Version::One => interfaces.iter().filter(matching_control).find(|ac| {
+                class_descriptor(ac, 1)
+                    .and_then(|header| pins(header, 7))
+                    .is_some_and(|streams| streams.contains(&interface.number))
+            }),
+            Version::Two => match association(interface.number) {
+                Some(group) => interfaces
+                    .iter()
+                    .filter(matching_control)
+                    .find(|ac| association(ac.number) == Some(group)),
+                None => interfaces[..index]
+                    .iter()
+                    .rev()
+                    .filter(matching_control)
+                    .find(|ac| association(ac.number).is_none()),
+            },
+        };
+        let Some(ac) = ac else { continue };
+        let control = Control {
+            interface: ac.number,
+            version,
+            descriptors: ac
+                .descriptors
+                .iter()
+                .copied()
+                .filter(|d| d[1] == 0x24)
+                .collect(),
+        };
+        if control.terminal(format.terminal).is_some() {
+            first = Some(Stream {
+                interface: interface.number,
+                control,
+                formats: vec![format],
+            });
+        }
+    }
+    first
+}
+
+fn class_descriptor<'a>(interface: &Interface<'a>, subtype: u8) -> Option<&'a [u8]> {
+    interface
+        .descriptors
+        .iter()
+        .copied()
+        .find(|desc| desc[1] == 0x24 && desc.get(2) == Some(&subtype))
+}
+
+fn parse_format(interface: &Interface<'_>, version: Version) -> Option<Format> {
+    let general = class_descriptor(interface, 1)?;
+    let format = class_descriptor(interface, 2)?;
+    if format.get(3) != Some(&1) {
+        return None;
+    }
+    let (channels, sample_bytes, bits) = match version {
+        Version::One if general.get(5..7) == Some(&[1, 0]) => {
+            (*format.get(4)?, *format.get(5)?, *format.get(6)?)
+        }
+        Version::Two if general.get(5) == Some(&1) && *general.get(6)? & 1 != 0 => {
+            (*general.get(10)?, *format.get(4)?, *format.get(5)?)
+        }
+        _ => return None,
+    };
+    if channels == 0 || !(1..=4).contains(&sample_bytes) || !(1..=sample_bytes * 8).contains(&bits)
+    {
+        return None;
+    }
+    let (at, endpoint) = interface.descriptors.iter().enumerate().find(|(_, desc)| {
+        desc[1] == 5
+            && desc.len() >= 7
+            && desc[2] & 0xf0 == 0x80
+            && desc[2] & 0x0f != 0
+            && matches!(desc[3] & 0x33, 1 | 0x21)
+            && (1..=16).contains(&desc[6])
+    })?;
+    let packet = u16::from_le_bytes([endpoint[4], endpoint[5]]);
+    let transactions = (packet >> 11) & 3;
+    let after_endpoint = &interface.descriptors[at + 1..];
+    let capacity = match after_endpoint.first() {
+        Some(desc) if desc[1] == 0x30 && desc.len() >= 6 => u16::from_le_bytes([desc[4], desc[5]]),
+        _ if transactions != 3 => (packet & 2047) * (1 + transactions),
+        _ => return None,
+    };
+    if !(1..=49_152).contains(&capacity) {
+        return None;
+    }
+    let rates = if version == Version::One {
+        let count = usize::from(*format.get(7)?);
+        if count == 0 {
+            let min = triplet(format.get(8..11)?);
+            let max = triplet(format.get(11..14)?);
+            if min == 0 || max < min {
+                return None;
+            }
+            vec![RateRange { min, max, step: 0 }]
+        } else {
+            let rates: Vec<_> = format
+                .get(8..8 + 3 * count)?
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|bytes| triplet(bytes))
+                .filter(|&rate| rate != 0)
+                .map(RateRange::fixed)
+                .collect();
+            if rates.is_empty() {
+                return None;
+            }
+            rates
+        }
+    } else {
+        Vec::new()
+    };
+    let endpoint_rate_control = after_endpoint
+        .iter()
+        .take_while(|desc| desc[1] != 5)
+        .any(|desc| {
+            desc[1] == 0x25 && desc.get(2) == Some(&1) && desc.get(3).is_some_and(|b| b & 1 != 0)
+        });
+    Some(Format {
+        endpoint: Endpoint {
+            interface: interface.number,
+            alt: interface.alt,
+            address: endpoint[2],
+            bulk: false,
+            capacity: usize::from(capacity),
+        },
+        interval: endpoint[6],
+        channels,
+        sample_bytes,
+        bits,
+        terminal: *general.get(3)?,
+        rates,
+        endpoint_rate_control,
+    })
+}
+
+fn triplet(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0])
+}
+
+fn pcm(sample: &[u8], bits: u8) -> f32 {
+    // PCM is left-justified, including 24-bit audio in a four-byte subslot.
+    let mut bytes = [0; 4];
+    bytes[4 - sample.len()..].copy_from_slice(sample);
+    let shift = 32 - bits;
+    let value = (i32::from_le_bytes(bytes) >> shift) << shift;
+    value as f32 / 2_147_483_648.0
+}
+
+#[derive(Clone, Copy)]
+pub struct VolumeRange {
+    pub min: i16,
+    pub max: i16,
+    pub step: u16,
+}
+
+impl VolumeRange {
+    pub fn nearest(self, db: f32) -> i16 {
+        let min = f32::from(self.min);
+        let max = f32::from(self.max);
+        let step = f32::from(self.step.max(1));
+        let steps = ((db - min) / step)
+            .round()
+            .clamp(0.0, ((max - min) / step).floor());
+        (min + steps * step) as i16
+    }
+}
+
+pub fn db_to_slider(db: i16, min: i16, max: i16) -> f32 {
+    if db <= min {
+        return 0.0;
+    }
+    let db = f32::from(db.min(max)) - f32::from(max);
+    10.0_f32.powf(db / (20.0 * 256.0)).cbrt()
+}
+
+pub fn slider_to_db(slider: f32, min: i16, max: i16) -> f32 {
+    if slider <= 0.0 {
+        return f32::from(min);
+    }
+    let db = f32::from(max) + 60.0 * 256.0 * slider.min(1.0).log10();
+    db.max(f32::from(min))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(descriptors: &[&[u8]]) -> Vec<u8> {
+        descriptors
+            .iter()
+            .flat_map(|desc| desc.iter().copied())
+            .collect()
+    }
+
+    #[test]
+    fn uac1_uses_the_control_header_and_ignores_feedback() {
+        let descriptors = bytes(&[
+            &[9, 2, 9, 0, 0, 1, 0, 128, 50],
+            &[9, 2, 0, 0, 3, 2, 0, 128, 50],
+            &[9, 4, 3, 0, 0, 1, 1, 0, 0],
+            &[9, 0x24, 1, 0, 1, 0, 0, 1, 5],
+            &[12, 0x24, 2, 1, 1, 2, 0, 2, 3, 0, 0, 0],
+            &[10, 0x24, 6, 2, 1, 1, 1, 2, 2, 0],
+            &[9, 0x24, 3, 3, 1, 1, 0, 2, 0],
+            &[9, 4, 5, 0, 0, 1, 2, 0, 0],
+            &[9, 4, 5, 1, 2, 1, 2, 0, 0],
+            &[7, 0x24, 1, 3, 0, 1, 0],
+            &[14, 0x24, 2, 1, 2, 2, 16, 2, 0x44, 0xac, 0, 0x80, 0xbb, 0],
+            &[7, 5, 0x81, 0x11, 4, 0, 1],
+            &[9, 5, 0x82, 5, 0, 0x0a, 4, 0, 0],
+            &[7, 0x25, 1, 1, 0, 0, 0],
+            &[9, 4, 5, 2, 1, 1, 2, 0, 0],
+            &[7, 0x24, 1, 3, 0, 1, 0],
+            &[14, 0x24, 2, 1, 2, 3, 24, 0, 0, 0x7d, 0, 0, 0x77, 1],
+            &[9, 5, 0x82, 5, 64, 2, 4, 0, 0],
+            &[9, 2, 9, 0, 0, 3, 0, 128, 50],
+        ]);
+        assert!(parse(&descriptors, 1).is_none());
+        let stream = parse(&descriptors, 2).unwrap();
+        assert_eq!(stream.interface, 5);
+        assert_eq!(stream.control.interface, 3);
+        assert_eq!(stream.control.version, Version::One);
+        assert_eq!(
+            stream.control.features(3),
+            [Feature {
+                unit: 2,
+                channels: vec![1, 2, 2]
+            }]
+        );
+        let [first, second] = stream.formats.as_slice() else {
+            panic!("expected two formats")
+        };
+        assert_eq!(first.endpoint.address, 0x82);
+        assert_eq!(first.endpoint.capacity, 1024);
+        assert_eq!(
+            (
+                first.interval,
+                first.channels,
+                first.sample_bytes,
+                first.bits
+            ),
+            (4, 2, 2, 16)
+        );
+        assert!(first.endpoint_rate_control);
+        assert_eq!(
+            first.rates,
+            [RateRange::fixed(44_100), RateRange::fixed(48_000)]
+        );
+        assert_eq!(
+            second.rates,
+            [RateRange {
+                min: 32_000,
+                max: 96_000,
+                step: 0
+            }]
+        );
+        assert_eq!(second.endpoint.alt, 2);
+        assert!(!second.endpoint_rate_control);
+        assert_eq!(first.queue_size(true).transfer_bytes, 4096);
+    }
+
+    #[test]
+    fn uac2_binds_the_stream_to_its_function_and_clock() {
+        let iad = [8, 11, 4, 2, 1, 0, 0x20, 0];
+        let mut descriptors = bytes(&[
+            &[9, 2, 0, 0, 3, 1, 0, 128, 50],
+            &[9, 4, 2, 0, 0, 1, 1, 0x20, 0],
+            &[12, 0x24, 3, 3, 1, 1, 0, 1, 12, 0, 0, 0],
+            &iad,
+            &[9, 4, 4, 0, 0, 1, 1, 0x20, 0],
+            &[8, 0x24, 0x0a, 10, 3, 3, 0, 0],
+            &[8, 0x24, 0x0b, 11, 1, 10, 1, 0],
+            &[7, 0x24, 0x0c, 12, 11, 5, 0],
+            &[17, 0x24, 2, 1, 1, 2, 0, 12, 2, 3, 0, 0, 0, 0, 0, 0, 0],
+            &[12, 0x24, 3, 3, 1, 1, 0, 1, 12, 0, 0, 0],
+            &[9, 4, 5, 1, 1, 1, 2, 0x20, 0],
+            &[16, 0x24, 1, 3, 0, 1, 1, 0, 0, 0, 2, 3, 0, 0, 0, 0],
+            &[6, 0x24, 2, 1, 4, 24],
+            &[7, 5, 0x83, 0x25, 0, 4, 1],
+            &[6, 0x30, 0, 0, 0, 4],
+        ]);
+        for with_iad in [true, false] {
+            if !with_iad {
+                descriptors.drain(30..30 + iad.len());
+            }
+            let stream = parse(&descriptors, 1).unwrap();
+            assert_eq!(stream.interface, 5);
+            assert_eq!(stream.control.interface, 4);
+            assert_eq!(stream.control.version, Version::Two);
+            assert_eq!(stream.control.terminal_clock(3), Some(12));
+            assert_eq!(stream.control.clock(12), Some(Clock::Multiplier(11)));
+            assert_eq!(stream.control.clock(11), Some(Clock::Selector(&[10])));
+            assert_eq!(
+                stream.control.clock(10),
+                Some(Clock::Source { writable: true })
+            );
+            assert!(stream.control.features(3).is_empty());
+            let format = &stream.formats[0];
+            assert_eq!(
+                (format.channels, format.sample_bytes, format.bits),
+                (2, 4, 24)
+            );
+            assert_eq!(format.endpoint.capacity, 1024);
+            assert!(format.rates.is_empty());
+        }
+    }
+
+    fn format(channels: u8, bits: u8, sample_bytes: u8, capacity: usize, rate: u32) -> Format {
+        Format {
+            endpoint: Endpoint {
+                interface: 1,
+                alt: 1,
+                address: 0x81,
+                bulk: false,
+                capacity,
+            },
+            interval: 1,
+            channels,
+            sample_bytes,
+            bits,
+            terminal: 1,
+            rates: vec![RateRange::fixed(rate)],
+            endpoint_rate_control: false,
+        }
+    }
+
+    #[test]
+    fn chooses_rate_channels_resolution_and_packet_size_in_order() {
+        let formats = [
+            format(2, 16, 2, 240, 32_000),
+            format(2, 16, 2, 240, 44_100),
+            format(1, 16, 2, 100, 48_000),
+            format(2, 24, 3, 300, 48_000),
+            format(2, 16, 2, 240, 48_000),
+            format(2, 16, 2, 200, 48_000),
+            format(2, 16, 2, 180, 48_000),
+        ];
+        let select = |formats: &[Format]| {
+            choose_format(formats, |format| format.rate(&format.rates, false, (1, 1)))
+        };
+        assert_eq!(
+            select(&formats).unwrap(),
+            (
+                5,
+                Rate {
+                    capture: 48_000,
+                    clock: 48_000
+                }
+            )
+        );
+        assert_eq!(select(&formats[..2]).unwrap().1.capture, 44_100);
+        let range = RateRange {
+            min: 20_000,
+            max: 25_000,
+            step: 1000,
+        };
+        assert_eq!(
+            formats[5].rate(&[range], false, (2, 1)),
+            Some(Rate {
+                capture: 48_000,
+                clock: 24_000
+            })
+        );
+        let range = RateRange {
+            min: 32_000,
+            max: 96_000,
+            step: 5000,
+        };
+        assert_eq!(
+            formats[5].rate(&[range], false, (1, 1)).unwrap().capture,
+            47_000
+        );
+        assert_eq!(formats[5].max_rate(false), 50_000);
+        assert_eq!(clock_rate(24_000, (2, 1)), Some(48_000));
+    }
+
+    #[test]
+    fn pcm_is_signed_little_endian_and_keeps_only_complete_stereo_frames() {
+        let mono = format(1, 16, 2, 0, 0);
+        assert_eq!(
+            mono.pcm(&[0, 0x80, 0, 0x40, 0x55]).collect::<Vec<_>>(),
+            [[-1.0; 2], [0.5; 2]]
+        );
+        let packed = format(3, 24, 3, 0, 0);
+        assert_eq!(
+            packed.pcm(&[0, 0, 0xc0, 0, 0, 0x40, 0, 0, 0x20]).next(),
+            Some([-0.5, 0.5])
+        );
+        for bits in [24, 32] {
+            let padded = format(2, bits, 4, 0, 0);
+            assert_eq!(
+                padded.pcm(&[0, 0, 0, 0x80, 0, 0, 0, 0x20]).next(),
+                Some([-1.0, 0.25])
+            );
+        }
+    }
+
+    #[test]
+    fn hardware_volume_uses_cubic_amplitude_and_quantizes_db() {
+        let range = VolumeRange {
+            min: -24 * 256,
+            max: 6 * 256,
+            step: 128,
+        };
+        assert_eq!(db_to_slider(range.min, range.min, range.max), 0.0);
+        assert_eq!(db_to_slider(range.max, range.min, range.max), 1.0);
+        assert_eq!(
+            range.nearest(slider_to_db(0.0, range.min, range.max)),
+            range.min
+        );
+        assert_eq!(
+            range.nearest(slider_to_db(1.0, range.min, range.max)),
+            range.max
+        );
+        let quiet = -14 * 256;
+        let slider = db_to_slider(quiet, range.min, range.max);
+        assert!((slider.powi(3) - 0.1).abs() < 1e-6);
+        assert_eq!(
+            range.nearest(slider_to_db(slider, range.min, range.max)),
+            quiet
+        );
+    }
+}
