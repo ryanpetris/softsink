@@ -123,7 +123,7 @@ jobs:
           just HOST_ARCHIVE="build/portable/softsink-$SOFTSINK_VERSION-linux-amd64.tar.gz" check-package-deb
       - name: Record package checksum
         working-directory: build/release
-        run: sha256sum "softsink_${SOFTSINK_VERSION}-1~${DEB_DISTRIBUTION}_amd64.deb" > "SHA256SUMS-$DEB_DISTRIBUTION"
+        run: sha256sum "softsink_${SOFTSINK_VERSION}-1.${DEB_DISTRIBUTION}_amd64.deb" > "SHA256SUMS-$DEB_DISTRIBUTION"
       - uses: actions/upload-artifact@v7
         with:
           name: packages-${{ matrix.distribution }}
@@ -275,7 +275,7 @@ jobs:
           test -f "softsink-$SOFTSINK_VERSION-linux-amd64.tar.gz"
           test -f "softsink-$SOFTSINK_VERSION-1-x86_64.pkg.tar.zst"
           for distribution in trixie resolute; do
-            test -f "softsink_${SOFTSINK_VERSION}-1~${distribution}_amd64.deb"
+            test -f "softsink_${SOFTSINK_VERSION}-1.${distribution}_amd64.deb"
           done
           test -f "softsink-$SOFTSINK_VERSION-windows-amd64.zip"
           test -f "softsink-$SOFTSINK_VERSION-macos-arm64.zip"

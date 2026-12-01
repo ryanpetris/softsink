@@ -12,7 +12,9 @@ arch_base := 'docker.io/library/archlinux:base'
 deb_base := if DEB_DISTRIBUTION == 'trixie' { trixie_base } else if DEB_DISTRIBUTION == 'resolute' { resolute_base } else { '' }
 portable := 'build/release/softsink-' + SOFTSINK_VERSION + '-linux-amd64.tar.gz'
 arch := 'build/release/softsink-' + SOFTSINK_VERSION + '-1-x86_64.pkg.tar.zst'
-deb := 'build/release/softsink_' + SOFTSINK_VERSION + '-1~' + DEB_DISTRIBUTION + '_amd64.deb'
+# GitHub release assets cannot contain '~', so the file name has '.' where the
+# package version has '~'.
+deb := 'build/release/softsink_' + SOFTSINK_VERSION + '-1.' + DEB_DISTRIBUTION + '_amd64.deb'
 archive := if HOST_ARCHIVE == '' { portable } else { HOST_ARCHIVE }
 
 default:

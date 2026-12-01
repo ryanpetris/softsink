@@ -159,8 +159,8 @@ Target details:
 
 - **Portable tar archive** (`package-host-tar`): Builds on Ubuntu 26.04 (glibc 2.43) and writes `build/release/softsink-<version>-linux-amd64.tar.gz`, including the binary, desktop entry, icons, docs, checksums, and generated third-party notices.
 - **Arch Linux** (`package-host-arch`): Repackages the portable archive into `build/release/softsink-<version>-1-x86_64.pkg.tar.zst`. Accepts `HOST_ARCHIVE`.
-- **Ubuntu 26.04** (`DEB_DISTRIBUTION=resolute package-host-deb`): Repackages the portable archive into `build/release/softsink_<version>-1~resolute_amd64.deb`. Accepts `HOST_ARCHIVE`.
-- **Debian 13** (`DEB_DISTRIBUTION=trixie package-host-deb`): Compiles its own executable against Debian 13 libraries into `build/release/softsink_<version>-1~trixie_amd64.deb` and rejects `HOST_ARCHIVE`.
+- **Ubuntu 26.04** (`DEB_DISTRIBUTION=resolute package-host-deb`): Repackages the portable archive into `build/release/softsink_<version>-1.resolute_amd64.deb`. Accepts `HOST_ARCHIVE`.
+- **Debian 13** (`DEB_DISTRIBUTION=trixie package-host-deb`): Compiles its own executable against Debian 13 libraries into `build/release/softsink_<version>-1.trixie_amd64.deb` and rejects `HOST_ARCHIVE`.
 
 ### Package Validation
 
