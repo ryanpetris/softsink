@@ -57,7 +57,7 @@ See the [Installation guide](docs/installation.md) for signing steps, permission
 
 1. Plug in your UVC capture card (through a USB OTG adapter or hub on Android).
 2. Open **Softsink** (on Android, the system also offers to open Softsink when a card is plugged in).
-3. Softsink opens your last-selected (or first detected) capture card and picks the highest frame-rate mode automatically.
+3. Softsink opens your last-selected (or first detected) capture card and automatically picks the fastest 16:9 mode of at least 1920x1080, then the fastest 16:10 mode of at least 1920x1200, or the fastest mode available.
 
 On desktop, press `F11` to toggle fullscreen, `Ctrl+C` (`Cmd+C` on macOS) to copy the current frame to the clipboard, and `Esc` to dismiss menus, the side panel, or fullscreen. On Android, tap the video to show the controls, pinch to zoom, and press **Back** to close the side panel or exit. See [Using Softsink](docs/usage.md) for controls, capture modes, scaling, audio, and the stats readout.
 

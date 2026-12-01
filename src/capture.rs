@@ -107,19 +107,39 @@ pub fn scan_on_request(requests: Receiver<()>, commands: Sender<Command>) {
     }
 }
 
+/// Picks the fastest mode, then the largest, then an uncompressed one. Modes
+/// at least 1920 pixels wide at 16:9 come first, then at 16:10, so a card
+/// whose fastest modes are small or 4:3 still opens at a usual widescreen size.
 fn choose_mode(modes: impl IntoIterator<Item = Mode>) -> Option<Mode> {
-    modes
+    let modes: Vec<_> = modes
         .into_iter()
         .filter(|mode| mode.valid_interval())
-        .max_by(|a, b| {
-            let rate_a = u64::from(a.interval.denominator) * u64::from(b.interval.numerator);
-            let rate_b = u64::from(b.interval.denominator) * u64::from(a.interval.numerator);
-            let area = |mode: &Mode| u64::from(mode.width) * u64::from(mode.height);
-            rate_a
-                .cmp(&rate_b)
-                .then_with(|| area(a).cmp(&area(b)))
-                .then_with(|| (a.pixel != PixelFormat::Mjpeg).cmp(&(b.pixel != PixelFormat::Mjpeg)))
+        .collect();
+    let widescreen = |mode: &Mode, [width, height]: [u64; 2]| {
+        mode.width >= 1920 && u64::from(mode.width) * height == u64::from(mode.height) * width
+    };
+    [Some([16, 9]), Some([16, 10]), None]
+        .into_iter()
+        .find_map(|ratio| {
+            fastest(
+                modes
+                    .iter()
+                    .copied()
+                    .filter(|mode| ratio.is_none_or(|ratio| widescreen(mode, ratio))),
+            )
         })
+}
+
+fn fastest(modes: impl Iterator<Item = Mode>) -> Option<Mode> {
+    modes.max_by(|a, b| {
+        let rate_a = u64::from(a.interval.denominator) * u64::from(b.interval.numerator);
+        let rate_b = u64::from(b.interval.denominator) * u64::from(a.interval.numerator);
+        let area = |mode: &Mode| u64::from(mode.width) * u64::from(mode.height);
+        rate_a
+            .cmp(&rate_b)
+            .then_with(|| area(a).cmp(&area(b)))
+            .then_with(|| (a.pixel != PixelFormat::Mjpeg).cmp(&(b.pixel != PixelFormat::Mjpeg)))
+    })
 }
 
 fn candidates(devices: &[Source], preferred: Option<&Source>, failed: &[Source]) -> Vec<Source> {
@@ -129,10 +149,20 @@ fn candidates(devices: &[Source], preferred: Option<&Source>, failed: &[Source])
     candidates
 }
 
-fn requested_mode(listed: &[Mode], saved: Option<Mode>) -> Option<Mode> {
+/// The saved mode while the device still lists it, or else the automatic
+/// choice among the listed modes other than `failed`, a picked mode that
+/// could not start.
+fn requested_mode(listed: &[Mode], saved: Option<Mode>, failed: Option<Mode>) -> Option<Mode> {
     saved
         .filter(|mode| mode.valid_interval() && listed.contains(mode))
-        .or_else(|| choose_mode(listed.iter().copied()))
+        .or_else(|| choose_mode(listed.iter().copied().filter(|&mode| Some(mode) != failed)))
+}
+
+/// One attempt to stream a source: the picked mode it leaves out of the
+/// automatic choice, and the picked mode it requested, if any.
+struct Attempt {
+    failed: Option<Mode>,
+    manual: Option<Mode>,
 }
 
 enum Next {
@@ -170,13 +200,23 @@ pub fn run(
         .find(|source| Some(source.name.as_str()) == last_source.as_deref())
         .cloned();
     let mut failed = Vec::new();
+    // A picked mode that failed to start, kept out of the automatic choice
+    // for its source until the user chooses again or the source fails
+    // outright, so a fallback that later restarts does not land on it.
+    let mut failed_mode: Option<(Source, Mode)> = None;
     let mut idle = None;
     loop {
         if let Some(source) = candidates(&status.devices, preferred.as_ref(), &failed)
             .into_iter()
             .next()
         {
-            let mut manual = None;
+            let mut attempt = Attempt {
+                failed: failed_mode
+                    .as_ref()
+                    .filter(|(failed, _)| *failed == source)
+                    .map(|&(_, mode)| mode),
+                manual: None,
+            };
             let result = stream(
                 &source,
                 &mut status,
@@ -184,7 +224,7 @@ pub fn run(
                 &inbox,
                 &proxy,
                 &commands,
-                &mut manual,
+                &mut attempt,
             );
             if status.device.take().is_some() {
                 idle = None;
@@ -200,6 +240,7 @@ pub fn run(
                 Ok(Next::Device(source)) => {
                     preferred = Some(source);
                     failed.clear();
+                    failed_mode = None;
                 }
                 Ok(Next::Exit) => return,
                 #[cfg(target_os = "android")]
@@ -215,13 +256,17 @@ pub fn run(
                     eprintln!("Capture failed for {}: {error}", source.name);
                     status.devices = platform_capture::devices();
                     if was_running {
+                        // An unplugged source starts over with every mode.
+                        if !status.devices.contains(&source) {
+                            failed_mode.take_if(|(failed, _)| *failed == source);
+                        }
                         failed.clear();
                         preferred = Some(source);
                         continue;
                     }
                     // A source that is no longer listed was unplugged, which
                     // says nothing about its mode.
-                    if let Some(mode) = manual
+                    if let Some(mode) = attempt.manual
                         && picked.get(&source.name) == Some(&mode)
                         && status.devices.contains(&source)
                     {
@@ -232,13 +277,13 @@ pub fn run(
                         {
                             return;
                         }
-                        if choose_mode(status.modes.iter().copied())
-                            .is_some_and(|automatic| automatic != mode)
-                        {
+                        if requested_mode(&status.modes, None, Some(mode)).is_some() {
+                            failed_mode = Some((source.clone(), mode));
                             preferred = Some(source);
                             continue;
                         }
                     }
+                    failed_mode.take_if(|(failed, _)| *failed == source);
                     preferred = None;
                     failed.push(source);
                 }
@@ -279,7 +324,7 @@ fn stream(
     inbox: &Mutex<Inbox>,
     proxy: &EventLoopProxy<Event>,
     commands: &Receiver<Command>,
-    manual: &mut Option<Mode>,
+    attempt: &mut Attempt,
 ) -> io::Result<Next> {
     #[cfg(target_os = "android")]
     if !crate::platform::foreground() {
@@ -288,9 +333,9 @@ fn stream(
     let device = platform_capture::open(source)?;
     status.modes = device.modes()?;
     let saved = picked.get(&source.name).copied();
-    let requested = requested_mode(&status.modes, saved)
+    let requested = requested_mode(&status.modes, saved, attempt.failed)
         .ok_or_else(|| io::Error::other("Device has no usable modes"))?;
-    *manual = saved.filter(|&saved| saved == requested);
+    attempt.manual = saved.filter(|&saved| saved == requested);
     let stream = device.start(requested)?;
     #[cfg(not(target_os = "android"))]
     let mut stream = stream;
@@ -413,15 +458,33 @@ mod tests {
     #[test]
     fn rate_precedes_area_and_format() {
         let fast = mode(PixelFormat::Mjpeg, 1280, 720, 1, 60);
-        let slow = mode(PixelFormat::Nv12, 3840, 2160, 1001, 60_000);
+        let slow = mode(PixelFormat::Nv12, 1600, 900, 1001, 60_000);
         assert_eq!(choose_mode([fast, slow]).unwrap().pixel, fast.pixel);
+        let fast = mode(PixelFormat::Mjpeg, 1920, 1080, 1, 60);
+        let slow = mode(PixelFormat::Nv12, 3840, 2160, 1, 30);
+        assert_eq!(choose_mode([fast, slow]), Some(fast));
+    }
+
+    #[test]
+    fn widescreen_floors_precede_faster_modes() {
+        let small = mode(PixelFormat::Yuyv, 1024, 768, 1, 120);
+        let tall = mode(PixelFormat::Yuyv, 2048, 1536, 1, 60);
+        let wide = mode(PixelFormat::Mjpeg, 1920, 1200, 1, 60);
+        let hd = mode(PixelFormat::Mjpeg, 1920, 1080, 1, 30);
+        assert_eq!(choose_mode([small, tall, wide, hd]), Some(hd));
+        assert_eq!(choose_mode([small, tall, wide]), Some(wide));
+        // A 4:3 mode above the floor does not count, so the fastest wins.
+        assert_eq!(choose_mode([small, tall]), Some(small));
+        // A 16:9 mode narrower than 1920 does not count either.
+        let narrow = mode(PixelFormat::Yuyv, 1280, 720, 1, 120);
+        assert_eq!(choose_mode([narrow, wide]), Some(wide));
     }
 
     #[test]
     fn area_precedes_format_at_equal_rate() {
-        let small = mode(PixelFormat::Nv12, 1280, 720, 2, 120);
-        let large = mode(PixelFormat::Mjpeg, 1920, 1080, 1, 60);
-        assert_eq!(choose_mode([large, small]).unwrap().width, large.width);
+        let small = mode(PixelFormat::Nv12, 1920, 1080, 2, 120);
+        let large = mode(PixelFormat::Mjpeg, 3840, 2160, 1, 60);
+        assert_eq!(choose_mode([large, small]), Some(large));
     }
 
     #[test]
@@ -461,9 +524,21 @@ mod tests {
         let automatic = mode(PixelFormat::Nv12, 1920, 1080, 1, 60);
         let manual = mode(PixelFormat::Mjpeg, 1280, 720, 1, 30);
         assert_eq!(
-            requested_mode(&[automatic, manual], Some(manual)),
+            requested_mode(&[automatic, manual], Some(manual), None),
             Some(manual)
         );
-        assert_eq!(requested_mode(&[automatic], Some(manual)), Some(automatic));
+        assert_eq!(
+            requested_mode(&[automatic], Some(manual), None),
+            Some(automatic)
+        );
+    }
+
+    #[test]
+    fn a_failed_pick_is_left_out_of_the_automatic_choice() {
+        let hd = mode(PixelFormat::Nv12, 1920, 1080, 1, 30);
+        let fast = mode(PixelFormat::Nv12, 1280, 720, 1, 60);
+        assert_eq!(requested_mode(&[hd, fast], None, None), Some(hd));
+        assert_eq!(requested_mode(&[hd, fast], None, Some(hd)), Some(fast));
+        assert_eq!(requested_mode(&[hd], None, Some(hd)), None);
     }
 }

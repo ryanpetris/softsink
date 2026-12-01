@@ -8,7 +8,7 @@ On startup, Softsink scans for capture devices (`/dev/video*` `uvcvideo` devices
 
 Softsink lists discrete-resolution **MJPEG**, **YUYV**, and **NV12** modes (on macOS, AVFoundation delivers modes as **YUYV** or **NV12**). For stepwise frame intervals, it uses the shortest interval.
 
-- **Automatic mode selection**: Picks the highest frame rate, breaks ties by largest resolution area, and prefers uncompressed **YUYV** or **NV12** over **MJPEG**.
+- **Automatic mode selection**: When no mode is saved for the device, Softsink first considers 16:9 modes of at least 1920x1080; if there are none, it considers 16:10 modes of at least 1920x1200; otherwise it considers all modes. Within the chosen group, it picks the highest frame rate, breaks ties by largest resolution area, and prefers uncompressed **YUYV** or **NV12** over **MJPEG**. That way, a card whose fastest modes are small (for example, 1024x768) or 4:3 still opens at a widescreen resolution when one is available.
 - **Manual mode selection**: Choosing a mode saves it per device and reuses it as long as the device still advertises it. If a saved mode fails to start while the device remains connected, Softsink drops the saved mode and falls back to automatic selection.
 - **Stream recovery**: If the active source is unplugged or its stream fails, Softsink rescans capture devices. If that source is still listed and had delivered frames, Softsink retries it first; otherwise it switches to another capture device. If no source starts, Softsink clears the picture, shows **No signal**, and rescans every second. A source that starts without sending frames stays selected with a black picture.
 
