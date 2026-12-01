@@ -463,7 +463,10 @@ impl Input {
                                             frames.len(),
                                         )?;
                                         if !frames.is_empty() {
-                                            writer.write(frames.iter().copied());
+                                            writer.write(
+                                                transfer.submitted(),
+                                                frames.iter().copied(),
+                                            );
                                         }
                                         Ok(())
                                     })
@@ -607,7 +610,7 @@ impl Volume {
         Some(uac::db_to_slider(db, self.min, self.max))
     }
 
-    fn set(&self, file: &File, slider: f32, active: impl FnOnce() -> bool) {
+    fn set(&self, file: &File, slider: f32, active: impl FnOnce() -> bool) -> Option<f32> {
         let target = uac::slider_to_db(slider, self.min, self.max);
         let db = self
             .ranges
@@ -617,12 +620,12 @@ impl Volume {
                 (f32::from(a) - target)
                     .abs()
                     .total_cmp(&(f32::from(b) - target).abs())
-            });
-        if let Some(db) = db
-            && active()
-        {
-            let _ = self.control.set(file, VOLUME, db.to_le_bytes());
+            })?;
+        if !active() {
+            return None;
         }
+        self.control.set(file, VOLUME, db.to_le_bytes()).ok()?;
+        Some(uac::db_to_slider(db, self.min, self.max))
     }
 }
 
@@ -687,15 +690,16 @@ impl InputLevel {
         Some(all_muted)
     }
 
-    pub fn set_volume(&self, target: f32, active: impl Fn() -> bool) {
-        if let Some(interfaces) = self.interfaces.upgrade()
-            && let Some(levels) = self.levels(&interfaces.file)
-        {
-            let scaled = self.balance.scale(&levels, target);
-            for (volume, slider) in self.volumes.iter().zip(scaled) {
-                volume.set(&interfaces.file, slider, &active);
-            }
+    pub fn set_volume(&self, target: f32, active: impl Fn() -> bool) -> Option<f32> {
+        let interfaces = self.interfaces.upgrade()?;
+        let levels = self.levels(&interfaces.file)?;
+        let scaled = self.balance.scale(&levels, target);
+        let mut loudest = Some(0.0_f32);
+        for (volume, slider) in self.volumes.iter().zip(scaled) {
+            let applied = volume.set(&interfaces.file, slider, &active);
+            loudest = loudest.zip(applied).map(|(a, b)| a.max(b));
         }
+        loudest
     }
 
     pub fn set_muted(&self, muted: bool, active: impl Fn() -> bool) {

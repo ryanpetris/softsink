@@ -930,6 +930,16 @@ impl Ui {
         }
         if ui
             .add(Button::selectable(
+                self.settings.mute_on_connect,
+                "Mute playback on connect",
+            ))
+            .clicked()
+        {
+            self.settings.mute_on_connect = !self.settings.mute_on_connect;
+            self.save_settings();
+        }
+        if ui
+            .add(Button::selectable(
                 self.settings.force_software_volume,
                 "Force software volume",
             ))
@@ -948,8 +958,9 @@ impl Ui {
     /// playback.
     fn audio_controls(&mut self, ui: &mut egui::Ui, audio: &Audio, width: f32, unavailable: bool) {
         let readings = audio.readings();
-        let mut volume = readings.level.unwrap_or(self.settings.volume);
-        let mut muted = readings.input_muted.unwrap_or(self.settings.muted);
+        let mut volume = crate::audio::unit(readings.level.unwrap_or(self.settings.volume));
+        let mut muted =
+            readings.muted_on_connect || readings.input_muted.unwrap_or(self.settings.muted);
         let glyph = if unavailable {
             icon::SPEAKER_X
         } else if muted {
@@ -961,17 +972,18 @@ impl Ui {
         } else {
             icon::SPEAKER_HIGH
         };
-        ui.add_enabled_ui(!unavailable, |ui| {
+        // A press on one source cannot operate the next source's controls.
+        let id = ui.make_persistent_id(self.status.device.as_ref().map(|source| &source.id));
+        ui.push_id(id, |ui| {
+            if unavailable || (readings.muted_on_connect && readings.controls_pending) {
+                ui.disable();
+            }
             let clicked = icon_button(ui, glyph, false).clicked();
             if clicked {
                 muted = !muted;
             }
             ui.spacing_mut().slider_width = width.min(ui.available_width());
-            let slider = ui.add(
-                Slider::new(&mut volume, 0.0..=1.0)
-                    .show_value(false)
-                    .trailing_fill(true),
-            );
+            let slider = volume_slider(ui, &mut volume, readings.muted_on_connect);
             if slider.drag_started() {
                 self.volume_drag = true;
             }
@@ -997,6 +1009,10 @@ impl Ui {
                     None => self.settings.muted = muted,
                 }
                 audio.set_gain(self.settings.volume, self.settings.muted);
+                audio.listen(
+                    readings.level.map(|_| volume),
+                    readings.input_muted.is_some(),
+                );
             }
             if slider.changed() || slider.drag_stopped() {
                 self.volume_drag = false;
@@ -1649,6 +1665,54 @@ fn arrow_toggle(ctx: &egui::Context, id: &str, rect: Rect, open: bool, layer: La
     toggle.inner
 }
 
+fn volume_slider(ui: &mut egui::Ui, volume: &mut f32, muted_on_connect: bool) -> egui::Response {
+    // egui centers a slider on the pointer even for a stationary press
+    // off-center on its thumb. Keep that grab silent until the pointer moves.
+    let grab = ui.make_persistent_id("volume thumb");
+    let holding_thumb = muted_on_connect && {
+        let (press, position) = ui.input(|input| {
+            let press = input.events.iter().rev().find_map(|event| match event {
+                egui::Event::PointerButton {
+                    pressed: true, pos, ..
+                } => Some(*pos),
+                _ => None,
+            });
+            (press, input.pointer.interact_pos())
+        });
+        if let Some(press) = press {
+            let height = ui
+                .spacing()
+                .interact_size
+                .y
+                .max(ui.text_style_height(&TextStyle::Body));
+            let radius = height / 2.5;
+            let half_width = match ui.visuals().handle_shape {
+                egui::style::HandleShape::Circle => radius,
+                egui::style::HandleShape::Rect { aspect_ratio } => radius * aspect_ratio,
+            };
+            let center = ui.next_widget_position().x
+                + half_width
+                + *volume * (ui.spacing().slider_width - 2.0 * half_width);
+            let origin = ((press.x - center).abs() <= half_width).then_some(press);
+            ui.data_mut(|data| data.insert_temp(grab, origin));
+        }
+        let origin = ui
+            .data(|data| data.get_temp::<Option<egui::Pos2>>(grab))
+            .flatten();
+        let stationary = origin.zip(position).is_some_and(|(a, b)| a.x == b.x);
+        if !stationary || ui.input(|i| !i.pointer.any_down()) {
+            ui.data_mut(|data| data.remove::<Option<egui::Pos2>>(grab));
+        }
+        stationary
+    };
+    let slider = if holding_thumb {
+        Slider::from_get_set(0.0..=1.0, |_| f64::from(*volume))
+    } else {
+        Slider::new(volume, 0.0..=1.0)
+    };
+    ui.add(slider.show_value(false).trailing_fill(true))
+}
+
 /// What the readout says the volume or mute acts on.
 fn control_text(kind: ControlKind, forced: bool) -> String {
     if forced {
@@ -2120,6 +2184,64 @@ mod tests {
         let (save, _) = std::sync::mpsc::channel();
         let (inhibition, _) = std::sync::mpsc::channel();
         Ui::new(commands, scan, Settings::default(), save, inhibition)
+    }
+
+    #[test]
+    fn grabbing_the_muted_slider_thumb_only_changes_volume_after_movement() {
+        for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
+            let ctx = egui::Context::default();
+            let pass = |events, mut level| {
+                let mut rect = Rect::NOTHING;
+                ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            rect = volume_slider(ui, &mut level, true).rect;
+                        });
+                    },
+                )
+                .drop_without_applying_deltas();
+                (rect, level)
+            };
+            let thumb = pass(vec![], 0.5).0.center() + vec2(3.0, 0.0);
+            let press = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            assert_eq!(
+                pass(
+                    vec![egui::Event::PointerMoved(thumb), press(thumb, true)],
+                    0.5
+                )
+                .1,
+                0.5
+            );
+            // A system volume change can move the thumb under a stationary pointer.
+            assert_eq!(pass(vec![], 0.1).1, 0.1);
+            assert_eq!(pass(vec![press(thumb, false)], 0.1).1, 0.1);
+            let moved = thumb + vec2(2.0, 0.0);
+            assert!(
+                pass(
+                    vec![press(thumb, true), egui::Event::PointerMoved(moved)],
+                    0.5
+                )
+                .1 > 0.5
+            );
+            pass(vec![press(moved, false)], 0.5);
+            assert_eq!(pass(vec![press(thumb, true)], 0.5).1, 0.5);
+            assert!(
+                pass(
+                    vec![egui::Event::PointerMoved(thumb + vec2(12.0, 0.0))],
+                    0.5
+                )
+                .1 > 0.5
+            );
+        }
     }
 
     #[test]

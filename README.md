@@ -30,7 +30,7 @@
 ## Why Softsink
 
 - **Low-latency video**: Captures MJPEG, YUYV, and NV12 from UVC capture cards and presents with minimal buffering using mailbox presentation (Vulkan on Linux and Android; Vulkan or DirectX 12 on Windows) and Metal immediate presentation on macOS.
-- **Automatic audio passthrough**: Pairs the capture card's audio input automatically (directly over USB on Android) and plays it to your default output (PipeWire on Linux, WASAPI on Windows, Core Audio on macOS, and AAudio on Android), using a ~10 ms adaptive resampling buffer to absorb clock drift.
+- **Automatic audio passthrough**: Pairs the capture card's audio input automatically (directly over USB on Android) and plays it to your default output (PipeWire on Linux, WASAPI on Windows, Core Audio on macOS, and AAudio on Android), using a ~10 ms adaptive resampling buffer to absorb clock drift. Playback starts muted in Softsink on connect until you unmute.
 - **Out-of-the-way controls**: Uses a compact header bar on desktop (with **Framed** and **Immersive** layouts on Linux and Windows) and auto-hiding floating controls in `F11` fullscreen and on Android.
 - **Flexible scaling**: Choose **Fit**, **Fill**, **Stretch**, **Integer**, or **1:1** pixel scaling. Zoom in **Fit**, **Fill**, or **Integer**, and pan whenever **Fit**, **Fill**, **Integer**, or **1:1** crops the picture.
 - **Orientation controls**: Rotate or mirror the video, and Softsink saves the orientation per capture device.
@@ -58,6 +58,7 @@ See the [Installation guide](docs/installation.md) for signature verification, p
 1. Plug in your UVC capture card (through a USB OTG adapter or hub on Android).
 2. Open **Softsink** (on Android, the system also offers to open Softsink when a card is plugged in).
 3. Softsink opens your last-selected (or first detected) capture card and automatically picks the fastest 16:9 mode of at least 1920x1080, then the fastest 16:10 mode of at least 1920x1200, or the fastest mode available.
+4. Audio pairs automatically and starts muted in Softsink when you open or switch sources. Click the speaker mute button to unmute at the displayed level, or move the volume slider to unmute at the new level. Turn off **Mute playback on connect** under **Options** to use the usual source or software mute settings on future connections.
 
 On desktop, press `F11` to toggle fullscreen, `Ctrl+C` (`Cmd+C` on macOS) to copy the current frame to the clipboard, and `Esc` to dismiss menus, the side panel, or fullscreen. On Android, tap the video to show the controls, pinch to zoom, and press **Back** to close the side panel or exit. See [Using Softsink](docs/usage.md) for controls, capture modes, scaling, audio, and the stats readout.
 

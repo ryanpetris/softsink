@@ -98,25 +98,27 @@ pub struct InputLevel {
 impl InputLevel {
     /// Asks PipeWire for the device's routes and waits for them. A
     /// subscription delivers the routes once but not their later changes.
-    fn update(&self) {
+    fn update(&self) -> bool {
         self.device
             .enum_params(0, Some(ParamType::Route), 0, u32::MAX);
-        let _ = round_trip(&self.mainloop, &self.core);
+        round_trip(&self.mainloop, &self.core).is_ok()
     }
 
     /// The level PipeWire last reported.
     pub fn volume(&self) -> Option<f32> {
-        self.update();
-        self.route.borrow().as_ref().and_then(Route::volume)
+        self.update()
+            .then(|| self.route.borrow().as_ref().and_then(Route::volume))
+            .flatten()
     }
 
     /// The mute PipeWire last reported.
     pub fn muted(&self) -> Option<bool> {
-        self.update();
-        self.route.borrow().as_ref().and_then(|route| route.muted)
+        self.update()
+            .then(|| self.route.borrow().as_ref().and_then(|route| route.muted))
+            .flatten()
     }
 
-    pub fn set_volume(&self, volume: f32) {
+    pub fn set_volume(&self, volume: f32) -> bool {
         self.send(|route| {
             let volumes = route.volumes.as_deref().unwrap_or(&[1.0]);
             Property::new(
@@ -125,7 +127,7 @@ impl InputLevel {
                     self.balance.scale(volumes, volume.powi(3)),
                 )),
             )
-        });
+        })
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -135,19 +137,23 @@ impl InputLevel {
     /// Sends one route property to PipeWire for the route as it stands now,
     /// so a port chosen elsewhere is kept. The value reads back once
     /// PipeWire applies it.
-    fn send(&self, property: impl FnOnce(&Route) -> Property) {
-        self.update();
+    fn send(&self, property: impl FnOnce(&Route) -> Property) -> bool {
+        if !self.update() {
+            return false;
+        }
         let Some(route) = self.route.borrow().clone() else {
-            return;
+            return false;
         };
         let value = route_value(&route, property(&route));
         let Ok((bytes, _)) = PodSerializer::serialize(Cursor::new(Vec::new()), &value) else {
-            return;
+            return false;
         };
-        if let Some(pod) = Pod::from_bytes(&bytes.into_inner()) {
-            self.device.set_param(ParamType::Route, 0, pod);
-        }
-        self.update();
+        let bytes = bytes.into_inner();
+        let Some(pod) = Pod::from_bytes(&bytes) else {
+            return false;
+        };
+        self.device.set_param(ParamType::Route, 0, pod);
+        self.update()
     }
 }
 

@@ -54,8 +54,8 @@ impl InputLevel {
             .map(|muted| muted.as_bool())
     }
 
-    pub fn set_volume(&self, volume: f32) {
-        let _ = unsafe { self.0.SetMasterVolumeLevelScalar(volume, std::ptr::null()) };
+    pub fn set_volume(&self, volume: f32) -> bool {
+        unsafe { self.0.SetMasterVolumeLevelScalar(volume, std::ptr::null()) }.is_ok()
     }
 
     pub fn set_muted(&self, muted: bool) {

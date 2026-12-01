@@ -89,7 +89,7 @@ impl App {
             self.active = active;
             self.ui.capture_active(active);
             if !active {
-                self.audio.select(None);
+                self.audio.select(None, false);
                 self.modifier_keys = Default::default();
                 self.modifiers = ModifiersState::empty();
             }
@@ -194,7 +194,8 @@ impl ApplicationHandler<Event> for App {
                 #[cfg(not(target_os = "android"))]
                 let select_audio = true;
                 if select_audio {
-                    self.audio.select(status.device.as_ref());
+                    self.audio
+                        .select(status.device.as_ref(), ui.settings.mute_on_connect);
                 }
                 if status.mode.is_none()
                     && let Some(renderer) = renderer

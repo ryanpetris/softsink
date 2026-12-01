@@ -34,6 +34,7 @@ pub struct Settings {
     pub audio_breakdown: bool,
     pub inhibit: bool,
     pub force_software_volume: bool,
+    pub mute_on_connect: bool,
 }
 
 impl Default for Settings {
@@ -52,6 +53,7 @@ impl Default for Settings {
             audio_breakdown: false,
             inhibit: true,
             force_software_volume: false,
+            mute_on_connect: true,
         }
     }
 }
@@ -90,6 +92,15 @@ pub fn save_changes(path: Option<PathBuf>, changes: Receiver<Settings>) {
 mod tests {
     use super::*;
     use crate::orientation::Rotation;
+
+    #[test]
+    fn existing_settings_start_muted_on_connect_and_preserve_an_opt_out() {
+        let mut settings: Settings = toml::from_str("muted = false").unwrap();
+        assert!(settings.mute_on_connect);
+        settings.mute_on_connect = false;
+        let saved = toml::to_string(&settings).unwrap();
+        assert_eq!(toml::from_str::<Settings>(&saved).unwrap(), settings);
+    }
 
     #[test]
     fn saved_modes_keep_the_interval_table() {

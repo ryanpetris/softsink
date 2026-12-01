@@ -53,6 +53,7 @@ struct Request {
 }
 
 struct Transfer {
+    submitted: u64,
     request: Box<Request>,
     bytes: Vec<u8>,
 }
@@ -252,6 +253,10 @@ pub struct Completion<'a> {
 }
 
 impl Completion<'_> {
+    pub fn submitted(&self) -> u64 {
+        self.transfer.submitted
+    }
+
     pub fn status(&self) -> i32 {
         self.transfer.request.urb.status
     }
@@ -320,7 +325,11 @@ impl Queue {
                     ..Default::default()
                 });
             }
-            let mut transfer = Transfer { request, bytes };
+            let mut transfer = Transfer {
+                request,
+                bytes,
+                submitted: 0,
+            };
             Self::submit(&self.interfaces.file, &mut transfer)?;
             let submitted = transfer.bytes.len();
             self.transfers.push(transfer);
@@ -336,6 +345,7 @@ impl Queue {
 
     fn submit(file: &File, transfer: &mut Transfer) -> io::Result<()> {
         loop {
+            transfer.submitted = super::monotonic_now().as_nanos() as u64;
             let submitted = result(unsafe {
                 libc::ioctl(
                     file.as_raw_fd(),

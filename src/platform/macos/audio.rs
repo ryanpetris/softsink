@@ -114,8 +114,8 @@ impl InputLevel {
         (status == 0).then_some(value)
     }
 
-    fn write<T>(&self, selector: AudioObjectPropertySelector, element: u32, value: T) {
-        unsafe {
+    fn write<T>(&self, selector: AudioObjectPropertySelector, element: u32, value: T) -> bool {
+        let status = unsafe {
             AudioObjectSetPropertyData(
                 self.device,
                 NonNull::from(&input(selector, element)),
@@ -123,8 +123,9 @@ impl InputLevel {
                 null(),
                 size_of::<T>() as u32,
                 NonNull::from(&value).cast::<c_void>(),
-            );
-        }
+            )
+        };
+        status == 0
     }
 
     /// The loudest channel's level, while every channel can be read, as
@@ -148,7 +149,7 @@ impl InputLevel {
 
     /// Sets the loudest channel to `volume`, scaling the others with it so
     /// their balance stays.
-    pub fn set_volume(&self, volume: f32) {
+    pub fn set_volume(&self, volume: f32) -> bool {
         // A channel that cannot be read leaves the balance unknown.
         let Some(current) = self
             .volumes
@@ -156,15 +157,17 @@ impl InputLevel {
             .map(|&element| self.read::<f32>(kAudioDevicePropertyVolumeScalar, element))
             .collect::<Option<Vec<f32>>>()
         else {
-            return;
+            return false;
         };
+        let mut applied = !current.is_empty();
         for (&element, level) in self
             .volumes
             .iter()
             .zip(self.balance.scale(&current, volume))
         {
-            self.write(kAudioDevicePropertyVolumeScalar, element, level);
+            applied &= self.write(kAudioDevicePropertyVolumeScalar, element, level);
         }
+        applied
     }
 
     pub fn set_muted(&self, muted: bool) {

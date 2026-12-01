@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::io;
 use std::sync::atomic::{
-    AtomicBool, AtomicU32, AtomicUsize,
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -36,8 +36,12 @@ pub(crate) const MAX_DRIFT: f64 = 0.005;
 // Bluetooth sink, before a start counts as failed.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 
+// No capture timestamp reaches this value while playback is muted on connect.
+const HELD: u64 = u64::MAX;
+
 #[derive(Default)]
 struct Session {
+    audible_from: AtomicU64,
     sound_card: AtomicBool,
     available: AtomicBool,
     unavailable: AtomicBool,
@@ -90,6 +94,18 @@ impl Session {
         self.control_epoch.store(epoch, Release);
     }
 
+    fn start_listening(&self, cutoff: u64, level: Option<f32>) {
+        // A newer queued edit has its own playback request. Keep its slider
+        // reading and let the worker confirm it before opening playback.
+        let pending = self.pending_edits.lock().unwrap();
+        if *pending == 0 {
+            if let Some(level) = level {
+                self.show_level(level);
+            }
+            self.audible_from.store(cutoff, Release);
+        }
+    }
+
     fn edit(&self, requests: &Sender<Message>, message: Message, publish: impl FnOnce()) {
         let mut pending = self.pending_edits.lock().unwrap();
         if requests.send(message).is_ok() {
@@ -127,6 +143,8 @@ impl ControlKind {
 pub struct Readings {
     /// The source has a sound card on its USB device.
     pub sound_card: bool,
+    pub muted_on_connect: bool,
+    pub controls_pending: bool,
     pub available: bool,
     /// The source has a sound card, but audio could not start or has stopped.
     pub unavailable: bool,
@@ -157,6 +175,12 @@ enum Message {
     Level(f32, usize),
     /// A mute state for the paired input.
     Mute(bool, usize),
+    /// Releases the playback mute after any preceding source control edits.
+    Listen {
+        displayed_level: Option<f32>,
+        check_input_mute: bool,
+        epoch: usize,
+    },
     /// A request to read the paired input's controls now.
     Poll,
     #[cfg(target_os = "android")]
@@ -293,14 +317,29 @@ impl Audio {
         }
     }
 
+    pub fn listen(&self, displayed_level: Option<f32>, check_input_mute: bool) {
+        if let Some((_, session)) = &self.current
+            && session.audible_from.load(Acquire) == HELD
+        {
+            let _ = self.requests.send(Message::Listen {
+                displayed_level,
+                check_input_mute,
+                epoch: self.gain.control_epoch.load(Acquire),
+            });
+        }
+    }
+
     pub fn readings(&self) -> Readings {
         let Some((_, session)) = &self.current else {
             return Readings::default();
         };
         let stream_id = session.started.load(Acquire);
-        let external = session.external(self.gain.control_epoch.load(Acquire));
+        let epoch = self.gain.control_epoch.load(Acquire);
+        let external = session.external(epoch);
         Readings {
+            controls_pending: epoch & 1 == 0 && !external,
             sound_card: session.sound_card.load(Relaxed),
+            muted_on_connect: session.audible_from.load(Acquire) == HELD,
             available: session.available.load(Relaxed),
             unavailable: session.unavailable.load(Relaxed),
             level: (external && session.has_level.load(Relaxed))
@@ -315,7 +354,7 @@ impl Audio {
         }
     }
 
-    pub fn select(&mut self, source: Option<&Source>) {
+    pub fn select(&mut self, source: Option<&Source>, mute_on_connect: bool) {
         if self.current.as_ref().map(|(source, _)| source.id.as_str())
             == source.map(|source| source.id.as_str())
         {
@@ -328,6 +367,7 @@ impl Audio {
         // whether the source has a sound card as soon as it is selected.
         self.current = source.map(|source| {
             let session = Session {
+                audible_from: AtomicU64::new(if mute_on_connect { HELD } else { 0 }),
                 sound_card: has_sound_card(source).into(),
                 ..Session::default()
             };
@@ -342,7 +382,7 @@ impl Audio {
 
 impl Drop for Audio {
     fn drop(&mut self) {
-        self.select(None);
+        self.select(None, false);
         #[cfg(target_os = "android")]
         if let Some(worker) = self.worker.take() {
             let _ = self.requests.send(Message::Quit);
@@ -392,7 +432,7 @@ impl Balance {
 }
 
 /// Clamps a volume to the unit range.
-fn unit(volume: f32) -> f32 {
+pub(crate) fn unit(volume: f32) -> f32 {
     if volume.is_finite() {
         volume.clamp(0.0, 1.0)
     } else {
@@ -425,6 +465,43 @@ impl ControlEdits {
     }
 }
 
+#[cfg(not(target_os = "android"))]
+fn write_level(level: &InputLevel, target: f32, held: bool) -> Option<f32> {
+    let before = held.then(|| level.volume()).flatten();
+    if !level.set_volume(target) || !held {
+        return None;
+    }
+    let actual = level.volume()?;
+    // A successful system write can land on a discrete device step. Compare
+    // against the device reading taken before the write, in the same worker.
+    (level_matches(actual, target)
+        || before.is_some_and(|before| (actual - target).abs() < (before - target).abs()))
+    .then_some(actual)
+}
+
+fn level_matches(actual: f32, target: f32) -> bool {
+    (actual - target).abs() <= 4.0 * f32::EPSILON * target
+}
+
+/// The input can report the displayed value directly or the step it applied
+/// for that request. A cached display value alone cannot confirm an edit.
+fn confirmed_level(
+    displayed: Option<f32>,
+    actual: Option<f32>,
+    written: Option<(f32, f32)>,
+) -> bool {
+    match (displayed, actual) {
+        (None, None) => true,
+        (Some(target), Some(actual)) => {
+            level_matches(actual, target)
+                || written.is_some_and(|(requested, step)| {
+                    requested == target && level_matches(actual, step)
+                })
+        }
+        _ => false,
+    }
+}
+
 fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
     let mut current: Option<(Source, Arc<Session>, Sender<Message>)> = None;
     // USB claims outlive the capture stream while the selected source retries.
@@ -436,6 +513,7 @@ fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
     // controls follow changes made outside Softsink. A read soon after an
     // edit can predate the edit, so polls wait a moment after one.
     let mut level: Option<InputLevel> = None;
+    let mut written_level = None;
     let mut edited = Instant::now();
     let mut stream_id = 0;
     let mut retry = true;
@@ -457,9 +535,9 @@ fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
         if (matches!(message, Ok(Message::Poll))
             || matches!(message, Err(RecvTimeoutError::Timeout))
                 && edited.elapsed() >= Duration::from_secs(1))
-            && let (Some(level), Some((_, session, _))) = (&level, &current)
+            && let Some((_, session, _)) = &current
         {
-            gain.refresh_controls(session, Some(level));
+            gain.refresh_controls(session, level.as_ref());
         }
         match message {
             #[cfg(target_os = "android")]
@@ -467,6 +545,7 @@ fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
             Ok(Message::Select(selected)) => {
                 playing = None;
                 level = None;
+                written_level = None;
                 #[cfg(target_os = "android")]
                 {
                     device = None;
@@ -482,12 +561,17 @@ fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
                     if let Some(level) = &level {
                         if let Some((volume, epoch)) = edits.level {
                             let active = || gain.accepts_edit(session, epoch);
+                            written_level = None;
                             if active() {
-                                level.set_volume(
+                                #[cfg(target_os = "android")]
+                                let applied = level.set_volume(volume, active);
+                                #[cfg(not(target_os = "android"))]
+                                let applied = write_level(
+                                    level,
                                     volume,
-                                    #[cfg(target_os = "android")]
-                                    active,
+                                    session.audible_from.load(Acquire) == HELD,
                                 );
+                                written_level = applied.map(|actual| (volume, actual));
                                 edited = Instant::now();
                             }
                         }
@@ -504,6 +588,39 @@ fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
                         }
                     }
                     *session.pending_edits.lock().unwrap() -= edits.count;
+                }
+                continue;
+            }
+            Ok(Message::Listen {
+                displayed_level,
+                check_input_mute,
+                epoch,
+            }) => {
+                if let Some((_, session, _)) = &current
+                    && session.audible_from.load(Acquire) == HELD
+                {
+                    let external = session.external(epoch);
+                    let actual = if external {
+                        level.as_ref().and_then(InputLevel::volume)
+                    } else {
+                        None
+                    };
+                    let applied = confirmed_level(displayed_level, actual, written_level)
+                        && (!check_input_mute
+                            || level.as_ref().and_then(InputLevel::muted) == Some(false));
+                    if applied
+                        && !session.stopped()
+                        && gain.control_epoch.load(Acquire) == epoch
+                        && let Some((_streams, _)) = &playing
+                    {
+                        #[cfg(not(target_os = "android"))]
+                        let nanos = _streams.0.now().as_nanos();
+                        #[cfg(target_os = "android")]
+                        let nanos = crate::platform::monotonic_now().as_nanos();
+                        session.start_listening(nanos as u64, actual);
+                    } else {
+                        gain.refresh_controls(session, level.as_ref());
+                    }
                 }
                 continue;
             }
@@ -563,6 +680,7 @@ fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
             // A reopened input can lose the controls it had. Forced
             // controls stay unread until released.
             gain.refresh_controls(session, input_level.as_ref());
+            written_level = None;
             level = input_level;
             open((device, host), session, &gain, &reported, wake, stream_id)
         });
@@ -638,6 +756,8 @@ fn stream_failed(
 }
 
 pub(crate) struct CaptureWriter {
+    fade_in: bool,
+    gain: Arc<Gain>,
     session: Arc<Session>,
     block: Arc<AtomicUsize>,
     producer: rtrb::Producer<[f32; 2]>,
@@ -648,14 +768,29 @@ impl CaptureWriter {
         self.session.stopped()
     }
 
-    pub(crate) fn write(&mut self, frames: impl ExactSizeIterator<Item = [f32; 2]>) {
+    pub(crate) fn write(&mut self, captured: u64, frames: impl ExactSizeIterator<Item = [f32; 2]>) {
         if self.stopped() {
             return;
         }
         self.block.store(frames.len(), Relaxed);
         let count = frames.len().min(self.producer.slots());
+        if count == 0 {
+            return;
+        }
         if let Ok(chunk) = self.producer.write_chunk_uninit(count) {
-            chunk.fill_from_iter(frames);
+            if captured < self.session.audible_from.load(Acquire)
+                || (self.fade_in && self.gain.current(&self.session) == 0.0)
+            {
+                chunk.fill_from_iter(std::iter::repeat_n([0.0; 2], count));
+            } else if std::mem::take(&mut self.fade_in) {
+                let ramp = frames.enumerate().map(|(i, [l, r])| {
+                    let gain = (i + 1) as f32 / count as f32;
+                    [l * gain, r * gain]
+                });
+                chunk.fill_from_iter(ramp);
+            } else {
+                chunk.fill_from_iter(frames);
+            }
         }
     }
 }
@@ -697,7 +832,15 @@ fn open(
     let mut output_frames = vec![[0.0; 2]; resampler.output_frames_max()];
 
     let capture_block = Arc::new(AtomicUsize::new(0));
+    // Capture timestamps are relative to the stream. A retry starts with
+    // fresh buffers and keeps the session's mute choice.
+    let held = session.audible_from.load(Acquire) == HELD;
+    if !held {
+        session.audible_from.store(0, Release);
+    }
     let writer = CaptureWriter {
+        fade_in: held,
+        gain: Arc::clone(gain),
         session: Arc::clone(session),
         block: Arc::clone(&capture_block),
         producer,
@@ -708,8 +851,9 @@ fn open(
         let channels = usize::from(input_config.channels);
         input.build_input_stream(
             input_config,
-            move |data: &[f32], _| {
+            move |data: &[f32], info| {
                 writer.write(
+                    info.timestamp().capture.as_nanos() as u64,
                     data.chunks_exact(channels)
                         .map(|frame| [frame[0], frame.get(1).copied().unwrap_or(frame[0])]),
                 );
@@ -830,6 +974,158 @@ fn ratio_adjustment(fill: usize, target: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn connect_mute_lasts_until_the_first_edit_and_resets_for_the_next_source() {
+        let (requests, messages) = mpsc::channel();
+        let mut audio = Audio {
+            gain: Arc::new(Gain::default()),
+            current: None,
+            requests,
+        };
+        let source = Source {
+            id: "A".into(),
+            name: "A".into(),
+        };
+        audio.select(Some(&source), true);
+        let Message::Select(Some((_, first, _))) = messages.try_recv().unwrap() else {
+            panic!("expected a selected source");
+        };
+        first.show(Some(0.75), Some(false), 0);
+        assert!(audio.readings().muted_on_connect);
+        assert_eq!(audio.readings().input_muted, Some(false));
+        assert_eq!(audio.readings().level, Some(0.75));
+        audio.set_gain(0.5, false);
+        audio.force_software(true);
+        assert_eq!(first.audible_from.load(Acquire), HELD);
+        assert!(messages.try_recv().is_err());
+        audio.force_software(false);
+        assert!(matches!(messages.try_recv(), Ok(Message::Poll)));
+        assert!(audio.readings().controls_pending);
+        first.show(Some(0.75), Some(false), 2);
+        assert!(!audio.readings().controls_pending);
+
+        audio.select(Some(&source), false);
+        assert!(audio.readings().muted_on_connect);
+        audio.set_level(0.25);
+        audio.listen(Some(0.25), false);
+        assert!(audio.readings().muted_on_connect);
+        assert!(matches!(messages.try_recv(), Ok(Message::Level(0.25, 2))));
+        assert!(matches!(
+            messages.try_recv(),
+            Ok(Message::Listen {
+                displayed_level: Some(0.25),
+                ..
+            })
+        ));
+        // A later edit still requests playback while the worker confirms the first.
+        audio.listen(Some(0.2), false);
+        assert!(matches!(
+            messages.try_recv(),
+            Ok(Message::Listen {
+                displayed_level: Some(0.2),
+                ..
+            })
+        ));
+        first.audible_from.store(10, Release);
+        audio.select(Some(&source), true);
+        audio.listen(None, false);
+        assert!(!audio.readings().muted_on_connect);
+        assert!(messages.try_recv().is_err());
+
+        let other = Source {
+            id: "B".into(),
+            name: "B".into(),
+        };
+        audio.select(Some(&other), true);
+        assert!(audio.readings().muted_on_connect);
+        audio.select(Some(&source), false);
+        assert!(!audio.readings().muted_on_connect);
+        assert_eq!(
+            audio.current.as_ref().unwrap().1.audible_from.load(Acquire),
+            0
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn a_device_level_must_match_the_request_before_playback_opens() {
+        assert!(!level_matches(0.85, 0.10));
+        assert!(!level_matches(0.01, 0.0));
+        for target in [0.0_f32, 0.001, 0.1, 0.333, 0.875, 1.0] {
+            assert!(level_matches(target.powi(3).cbrt(), target));
+        }
+    }
+
+    #[test]
+    fn a_speaker_click_checks_the_displayed_level_and_the_confirmed_device_step() {
+        assert!(!confirmed_level(Some(0.1), Some(0.85), None));
+        assert!(confirmed_level(Some(0.1), Some(0.1), None));
+        assert!(confirmed_level(Some(0.33), Some(0.35), Some((0.33, 0.35))));
+        assert!(!confirmed_level(Some(0.33), Some(0.85), Some((0.33, 0.35))));
+        assert!(!confirmed_level(None, Some(0.85), None));
+    }
+
+    #[test]
+    fn a_confirmed_zero_silences_the_card_before_the_held_capture_opens() {
+        let session = Arc::new(Session {
+            audible_from: HELD.into(),
+            ..Session::default()
+        });
+        session.show(Some(0.01), Some(false), 0);
+        let (producer, mut consumer) = RingBuffer::new(4);
+        let mut writer = CaptureWriter {
+            gain: Arc::default(),
+            session: Arc::clone(&session),
+            fade_in: true,
+            block: Default::default(),
+            producer,
+        };
+        *session.pending_edits.lock().unwrap() = 1;
+        session.start_listening(10, Some(0.0));
+        assert_eq!(session.audible_from.load(Acquire), HELD);
+        *session.pending_edits.lock().unwrap() = 0;
+        session.start_listening(11, Some(0.0));
+        assert_eq!(session.audible_from.load(Acquire), 11);
+        assert_eq!(writer.gain.current(&session), 0.0);
+        writer.write(12, [[1.0; 2]; 2].into_iter());
+        assert_eq!(consumer.pop().unwrap(), [0.0; 2]);
+        assert_eq!(consumer.pop().unwrap(), [0.0; 2]);
+    }
+
+    #[test]
+    fn first_live_samples_follow_the_applied_edit_even_if_capture_delivers_them_late() {
+        let session = Arc::new(Session {
+            audible_from: HELD.into(),
+            ..Session::default()
+        });
+        let (producer, mut consumer) = RingBuffer::new(12);
+        let mut writer = CaptureWriter {
+            gain: Arc::new(Gain {
+                volume: 1.0_f32.to_bits().into(),
+                ..Gain::default()
+            }),
+            session: Arc::clone(&session),
+            fade_in: true,
+            block: Default::default(),
+            producer,
+        };
+        let block = || [[1.0, -1.0]; 2].into_iter();
+        writer.write(8, block());
+        writer.write(9, block());
+        session.audible_from.store(11, Release);
+        writer.write(10, block());
+        writer.write(11, block());
+        writer.write(12, block());
+        for _ in 0..6 {
+            assert_eq!(consumer.pop().unwrap(), [0.0; 2]);
+        }
+        assert_eq!(consumer.pop().unwrap(), [0.5, -0.5]);
+        for _ in 0..3 {
+            assert_eq!(consumer.pop().unwrap(), [1.0, -1.0]);
+        }
+    }
 
     #[test]
     fn edits_keep_only_the_latest_values_before_the_next_command() {
