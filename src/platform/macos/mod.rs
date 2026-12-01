@@ -25,8 +25,8 @@ use objc2_app_kit::{
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaType};
 use objc2_core_media::{CMClock, CMTime, CMTimeFlags};
 use objc2_foundation::{
-    NSNotification, NSNotificationCenter, NSNotificationName, NSPoint, NSRect, NSUserDefaults,
-    ns_string,
+    NSNotification, NSNotificationCenter, NSNotificationName, NSPoint, NSProcessInfo, NSRect,
+    NSUserDefaults, ns_string,
 };
 use wgpu::PresentMode;
 use winit::event::KeyEvent;
@@ -53,6 +53,13 @@ pub const SHORTCUT: ModifiersState = ModifiersState::SUPER;
 pub const ROUNDS_CORNERS: bool = false;
 
 pub fn round_corners(_: &Window, _: bool) {}
+
+/// Names the process after the app. The app menu's About, Hide, and Quit
+/// items take the process name, which otherwise is the executable's
+/// lowercase name.
+pub fn name_process() {
+    NSProcessInfo::processInfo().setProcessName(ns_string!("Softsink"));
+}
 
 pub fn settings_path() -> Option<PathBuf> {
     env::var_os("HOME").map(|home| {

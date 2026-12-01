@@ -582,7 +582,7 @@ impl Ui {
             ui.painter().text(
                 rect.center() + vec2(0.0, top / 2.0),
                 Align2::CENTER_CENTER,
-                "No signal",
+                "No Signal",
                 FontId::proportional(18.0),
                 TEXT,
             );
@@ -611,7 +611,7 @@ impl Ui {
     /// The header stays clear of the backdrop so the window can still move,
     /// resize, and close.
     fn settings_error(&mut self, ctx: &egui::Context, top: f32) {
-        const CONTINUE: &str = "Continue with defaults";
+        const CONTINUE: &str = "Continue with Defaults";
         const QUIT: &str = "Quit";
         let Some(error) = &self.settings_error else {
             return;
@@ -672,7 +672,7 @@ impl Ui {
                                     .inner_margin(Margin::symmetric(padding.x as i8, 0))
                                     .show(ui, |ui| {
                                         ui.label(
-                                            RichText::new("Couldn't read config.toml")
+                                            RichText::new("Could Not Read config.toml")
                                                 .size(16.0)
                                                 .color(Color32::WHITE),
                                         );
@@ -1078,7 +1078,7 @@ impl Ui {
         if ui
             .add(Button::selectable(
                 self.settings.stats_visible,
-                "Show stats",
+                "Show Stats",
             ))
             .clicked()
         {
@@ -1088,7 +1088,7 @@ impl Ui {
         if ui
             .add(Button::selectable(
                 self.settings.keep_screen_awake,
-                "Keep screen awake",
+                "Keep Screen Awake",
             ))
             .clicked()
         {
@@ -1099,7 +1099,7 @@ impl Ui {
         if ui
             .add(Button::selectable(
                 self.settings.audio_mute_playback_on_connect,
-                "Mute playback on connect",
+                "Mute Playback on Connect",
             ))
             .clicked()
         {
@@ -1110,7 +1110,7 @@ impl Ui {
         if ui
             .add(Button::selectable(
                 self.settings.audio_software_controls_only,
-                "Force software volume",
+                "Force Software Volume",
             ))
             .clicked()
         {
@@ -1223,7 +1223,7 @@ impl Ui {
         if geometry
             .and_then(|geometry| geometry.zoom_label(self.view))
             .is_some()
-            && ui.button("Reset zoom").clicked()
+            && ui.button("Reset Zoom").clicked()
         {
             self.view = View::default();
         }
@@ -1248,8 +1248,8 @@ impl Ui {
             });
             ui.horizontal(|ui| {
                 for (label, flipped) in [
-                    ("Flip horizontal", &mut orientation.flip_horizontal),
-                    ("Flip vertical", &mut orientation.flip_vertical),
+                    ("Flip Horizontal", &mut orientation.flip_horizontal),
+                    ("Flip Vertical", &mut orientation.flip_vertical),
                 ] {
                     if ui.add(Button::selectable(*flipped, label)).clicked() {
                         *flipped = !*flipped;
@@ -1666,7 +1666,7 @@ fn readout(
                     ("Decode", INDENT, summary.map(|summary| &summary.decode)),
                     ("Render", INDENT, summary.map(|summary| &summary.render)),
                     (
-                        "Frame time",
+                        "Frame Time",
                         0.0,
                         summary.map(|summary| &summary.frame_time),
                     ),
@@ -1802,7 +1802,7 @@ fn readout(
                 let frame_top = (2000.0 / mode.fps()) as f32;
                 graph(
                     ui,
-                    "Frame time",
+                    "Frame Time",
                     width,
                     Some(frame_top),
                     samples,

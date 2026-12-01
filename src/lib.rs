@@ -639,6 +639,8 @@ fn zoom_modifiers(modifiers: ModifiersState, shortcut: ModifiersState) -> bool {
 
 /// Runs the app on `event_loop`, which the platform's entry point builds.
 pub fn run(event_loop: EventLoop<Event>) -> Result<(), Box<dyn Error>> {
+    #[cfg(target_os = "macos")]
+    platform::name_process();
     let path = platform::settings_path();
     let proxy = event_loop.create_proxy();
     let startup = Startup::load(path.as_deref(), |settings| {
