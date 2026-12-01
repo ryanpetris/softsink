@@ -243,6 +243,20 @@ impl ApplicationHandler<Event> for App {
                 let _ = window.drag_resize_window(edge);
                 return;
             }
+            // A press on empty header space moves the window or completes a
+            // double-click, and egui sees neither it nor its release.
+            #[cfg(target_os = "macos")]
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } if ui.press_title_bar(&window) => return,
+            #[cfg(target_os = "macos")]
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } if ui.release_title_bar(&window) => return,
             WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => ui.activity(),
             WindowEvent::Touch(_) => ui.touched(),
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),

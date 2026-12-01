@@ -20,8 +20,9 @@ pub enum Shell {
     /// and closes it, and a layout setting that chooses the header or the
     /// immersive bar.
     Custom,
-    /// A window with the platform's title bar and borders. The controls sit
-    /// in a header, or in the immersive bar while fullscreen.
+    /// A window with the platform's borders and window buttons, which float
+    /// over a header that takes the title bar's place. The controls sit in
+    /// the header, or in the immersive bar while fullscreen.
     Native,
     /// A surface that fills the screen. The controls always float over the
     /// video, and touch is the main input.

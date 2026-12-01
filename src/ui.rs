@@ -30,6 +30,10 @@ const SLIDE_SECONDS: f32 = 0.18;
 const HEADER_HEIGHT: f32 = 40.0;
 /// Width of the band along the window border that resizes the window, in points.
 const EDGE: f64 = 6.0;
+/// How far in points the pointer may travel between a press and its release
+/// for them to make a click.
+#[cfg(target_os = "macos")]
+const CLICK_DISTANCE: f32 = 4.0;
 /// The side panel's narrowest width, in points. Sources with many pixel
 /// formats widen it to fit their mode tables.
 const PANEL_WIDTH: f32 = 300.0;
@@ -67,6 +71,19 @@ const SHADOW: Shadow = Shadow {
     color: Color32::from_black_alpha(90),
 };
 
+/// A left press on empty header space, handled by the window instead of egui.
+#[cfg(target_os = "macos")]
+struct TitleBarPress {
+    origin: egui::Pos2,
+    /// Whether the press is the second click of a double-click.
+    double: bool,
+    /// Whether the pointer has left `CLICK_DISTANCE` of `origin`, so the
+    /// press is no click.
+    moved: bool,
+    /// AppKit's press, until the window starts moving from it.
+    native: Option<platform::Press>,
+}
+
 pub struct Ui {
     shell: Shell,
     status: Status,
@@ -93,8 +110,28 @@ pub struct Ui {
     /// instead of reaching the interface. Only a window with a frame of its
     /// own has one.
     pub edge: Option<ResizeDirection>,
+    /// The pointer in points, for telling where a press lands before egui
+    /// sees it.
+    #[cfg(target_os = "macos")]
+    pointer: Option<egui::Pos2>,
+    /// A left press on empty header space that egui never saw. Moving the
+    /// pointer away moves the window, and releasing it in place completes the
+    /// click.
+    #[cfg(target_os = "macos")]
+    title_bar_press: Option<TitleBarPress>,
+    /// Whether the last left click was pressed and released on empty header
+    /// space, so a second click there makes a double-click.
+    #[cfg(target_os = "macos")]
+    title_bar_click: bool,
+    /// The right edge of the system's window buttons. A double-click on the
+    /// header must not be released over the buttons.
+    #[cfg(target_os = "macos")]
+    window_buttons_end: f32,
     /// State from the latest pass, read by code that runs between passes.
     over_controls: bool,
+    /// The header and the rects of its controls. The rest of the header is
+    /// empty space, where a press moves the window.
+    title_bar: Option<(Rect, [Rect; 2])>,
     menu_open: bool,
     shown: f32,
     /// Whether a drag on the volume slider has yet to change the level.
@@ -130,7 +167,16 @@ impl Ui {
             panel: false,
             last_activity: Instant::now(),
             edge: None,
+            #[cfg(target_os = "macos")]
+            pointer: None,
+            #[cfg(target_os = "macos")]
+            title_bar_press: None,
+            #[cfg(target_os = "macos")]
+            title_bar_click: false,
+            #[cfg(target_os = "macos")]
+            window_buttons_end: 0.0,
             over_controls: false,
+            title_bar: None,
             menu_open: false,
             shown: 0.0,
             volume_drag: false,
@@ -201,6 +247,8 @@ impl Ui {
     }
 
     pub fn resize(&mut self, window: &Window, size: PhysicalSize<u32>) {
+        #[cfg(target_os = "macos")]
+        platform::place_window_buttons(window, HEADER_HEIGHT, false);
         let size = size.to_logical::<u32>(window.scale_factor());
         let size = [size.width, size.height];
         if window.fullscreen().is_none() && !window.is_maximized() && !size.contains(&0) {
@@ -297,6 +345,26 @@ impl Ui {
     /// pointer.
     pub fn pointer_moved(&mut self, window: &Window, position: PhysicalPosition<f64>) {
         self.activity();
+        #[cfg(target_os = "macos")]
+        {
+            let pointer = position.to_logical(window.scale_factor());
+            let pointer = egui::pos2(pointer.x, pointer.y);
+            self.pointer = Some(pointer);
+            if let Some(press) = &mut self.title_bar_press
+                && pointer.distance(press.origin) > CLICK_DISTANCE
+            {
+                press.moved = true;
+                // The release still belongs to the press after the window
+                // starts moving, so egui never sees it.
+                if press
+                    .native
+                    .as_ref()
+                    .is_some_and(|native| native.drag(window))
+                {
+                    press.native = None;
+                }
+            }
+        }
         let size = window.inner_size();
         let edge = EDGE * window.scale_factor();
         let resizable =
@@ -321,6 +389,64 @@ impl Ui {
 
     pub fn pointer_left(&mut self) {
         self.edge = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.pointer = None;
+        }
+    }
+
+    /// Whether `pos` is on empty header space.
+    fn on_title_bar(&self, pos: egui::Pos2) -> bool {
+        self.title_bar.is_some_and(|(header, controls)| {
+            header.contains(pos) && controls.iter().all(|rect| !rect.contains(pos))
+        })
+    }
+
+    /// Takes the left press AppKit is delivering if it lands on empty header
+    /// space with no menu open, and returns whether it did. egui never sees a
+    /// press it takes, since the window, not the interface, handles it.
+    #[cfg(target_os = "macos")]
+    pub fn press_title_bar(&mut self, window: &Window) -> bool {
+        self.title_bar_press = None;
+        let first_click = std::mem::take(&mut self.title_bar_click);
+        let Some(origin) = self
+            .pointer
+            .filter(|&pos| !self.menu_open && self.on_title_bar(pos))
+        else {
+            return false;
+        };
+        let Some(native) = platform::Press::current(window) else {
+            return false;
+        };
+        self.activity();
+        self.title_bar_press = Some(TitleBarPress {
+            origin,
+            double: first_click && native.clicks() == 2,
+            moved: false,
+            native: Some(native),
+        });
+        true
+    }
+
+    /// Ends a press taken by `press_title_bar` and returns whether there was
+    /// one. A double-click acts as on a title bar the system draws when both
+    /// of its clicks are pressed and released on empty header space.
+    #[cfg(target_os = "macos")]
+    pub fn release_title_bar(&mut self, window: &Window) -> bool {
+        let Some(press) = self.title_bar_press.take() else {
+            return false;
+        };
+        self.activity();
+        let click = !press.moved
+            && self.pointer.is_some_and(|pos| {
+                let buttons = platform::BUTTONS_LEFT as f32..=self.window_buttons_end;
+                self.on_title_bar(pos) && !buttons.contains(&pos.x)
+            });
+        if click && press.double {
+            platform::double_click_title_bar(window);
+        }
+        self.title_bar_click = click && !press.double;
+        true
     }
 
     /// Closes an open menu or the panel, or otherwise leaves fullscreen, and
@@ -353,6 +479,7 @@ impl Ui {
         if window.fullscreen().is_some() || window.is_maximized() {
             self.edge = None;
         }
+        self.title_bar = None;
         let ctx = ui.ctx().clone();
         let rect = ui.max_rect();
         let mut over_controls = false;
@@ -459,22 +586,17 @@ impl Ui {
             .resizable(false)
             .frame(frame)
             .show(ui, |ui| {
-                // A window with a frame of its own moves, maximizes, and
-                // closes from its header. Elsewhere the platform's title bar
-                // does that.
+                // The header is the window's title bar. A window with a frame
+                // of its own moves, maximizes, and closes from it here. The
+                // native shell's window buttons float over its left end, and
+                // a press on empty header space moves the window or completes
+                // a double-click there before egui sees it.
                 let custom = self.shell == Shell::Custom;
                 // Sensing clicks as well makes egui wait for pointer movement
                 // before the drag starts, so a press on a header button stays
                 // a click.
                 let sense = Sense::click_and_drag();
                 let drag = custom.then(|| ui.interact(ui.max_rect(), Id::unique("header"), sense));
-                if drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.drag_started_by(PointerButton::Primary))
-                    && window.drag_window().is_ok()
-                {
-                    ui.ctx().stop_dragging();
-                }
                 // Reserve space for the window buttons so the volume slider
                 // can shrink to the width left by the menus.
                 let controls = ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -507,10 +629,31 @@ impl Ui {
                     let layout =
                         egui::Layout::left_to_right(Align::Center).with_cross_justify(true);
                     let menus = ui
-                        .with_layout(layout, |ui| self.header_menus(ui, audio, geometry))
+                        .with_layout(layout, |ui| {
+                            // The menus start clear of the system's window buttons.
+                            #[cfg(target_os = "macos")]
+                            {
+                                let end =
+                                    platform::place_window_buttons(window, HEADER_HEIGHT, true);
+                                self.window_buttons_end = end;
+                                ui.add_space(end + 8.0 - ui.cursor().left());
+                            }
+                            self.header_menus(ui, audio, geometry)
+                        })
                         .inner;
                     [menus, buttons]
                 });
+                self.title_bar = Some((ui.max_rect() + frame.inner_margin, controls.inner));
+                // Only a press on empty header space moves the window, not
+                // one that starts on a control and drags off it.
+                let origin = ui.input(|input| input.pointer.press_origin());
+                if let Some(drag) = &drag
+                    && drag.drag_started_by(PointerButton::Primary)
+                    && origin.is_some_and(|pos| self.on_title_bar(pos))
+                    && window.drag_window().is_ok()
+                {
+                    ui.ctx().stop_dragging();
+                }
                 // A secondary click opens the window menu, as on a title bar
                 // the system draws.
                 if let Some(drag) = &drag

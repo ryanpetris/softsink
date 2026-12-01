@@ -25,9 +25,9 @@ Two layouts are available:
 
 ### macOS
 
-Softsink uses the system title bar and window borders with a minimum content size of 640x360 logical pixels. Outside fullscreen, the header bar sits below the title bar and keeps the five menus, volume controls, copy button, and fullscreen button; there is no Immersive layout button.
+Softsink uses the system window borders with no separate system title bar and a minimum content size of 640x360 logical pixels, including the header bar. Outside fullscreen, Softsink's header bar sits at the top of the window: the standard macOS close, minimize, and zoom buttons are at its left end, followed by the five menus and the volume controls, and the copy and fullscreen buttons are on the right. There is no **Immersive** layout button and no Softsink minimize, maximize, or close button. Drag empty space in the header bar to move the window. Double-clicking it follows **Double-click a window's title bar to** in System Settings: **Fill** fills the screen, **Zoom** zooms the window, **Minimize** minimizes it, and **Do Nothing** does nothing.
 
-The floating immersive controls appear only in fullscreen (`F11` or the fullscreen button), where the bottom bar has buttons for the side panel, copy, exit fullscreen, and close. Moving the pointer reveals the bar, which hides along with the cursor 2 seconds after the last input unless the pointer rests over the bar, a menu is open, or the side panel is open. The side panel stays open until you close it with its bar button, `Esc`, or a click outside the panel and bar.
+The floating immersive controls appear only in fullscreen (`F11` or the fullscreen button), where the bottom bar has buttons for the side panel, copy, exit fullscreen, and close. Moving the pointer reveals the bottom bar, which hides along with the cursor 2 seconds after the last input unless the pointer rests over the bar, a menu is open, or the side panel is open. The side panel stays open until you close it with its bar button, `Esc`, or a click outside the panel and bar. In fullscreen, macOS shows its own title bar when the pointer reaches the top edge.
 
 ### Android
 
