@@ -49,9 +49,9 @@ Download the package for your platform from the [latest release](https://github.
   - Other distributions: extract `softsink-<version>-linux-amd64.tar.gz` and run `./softsink`.
 - **Windows (10 and 11, x86-64)**: Extract `softsink-<version>-windows-amd64.zip` and run `softsink.exe`.
 - **macOS (13 or newer, Apple Silicon)**: Unzip `softsink-<version>-macos-arm64.zip`, move `Softsink.app` to `Applications`, and allow the ad-hoc signed app in **System Settings > Privacy & Security** on first launch.
-- **Android (10 or newer, arm64 with USB OTG)**: Sign `softsink-<version>-android-arm64.apk` with your own key using `apksigner` and install it.
+- **Android (10 or newer, arm64 with USB OTG)**: Install `softsink-<version>-android-arm64.apk` by opening it on the device or running `adb install -r`.
 
-See the [Installation guide](docs/installation.md) for signing steps, permissions, and platform requirements.
+See the [Installation guide](docs/installation.md) for signature verification, permissions, and platform requirements.
 
 ### 2. Connect and Launch
 
@@ -65,7 +65,7 @@ On desktop, press `F11` to toggle fullscreen, `Ctrl+C` (`Cmd+C` on macOS) to cop
 
 User guides:
 
-- [Installation](docs/installation.md) -- packages, archives, signing, permissions, and runtime requirements
+- [Installation](docs/installation.md) -- packages, archives, permissions, and runtime requirements
 - [Using Softsink](docs/usage.md) -- layouts, window controls, shortcuts, capture modes, scaling, audio, stats readout, and configuration
 
 Developer reference:

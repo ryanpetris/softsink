@@ -222,6 +222,25 @@ jobs:
           grep -F " versionName='$SOFTSINK_VERSION'" <<< "$badging"
           grep -Fx "sdkVersion:'29'" <<< "$badging"
           grep -Fx "native-code: 'arm64-v8a'" <<< "$badging"
+      - name: Sign the Android APK
+        env:
+          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          package="build/release/softsink-$SOFTSINK_VERSION-android-arm64.apk"
+          keystore="$RUNNER_TEMP/release.jks"
+          release_certificate=28a14a3dcd7bc232821627c3ce3b0fd0e8e9d24a1cb55151f442fe3bebd64961
+          base64 -d <<< "$ANDROID_KEYSTORE" > "$keystore"
+          "$tools/zipalign" -c -P 16 4 "$package"
+          "$tools/apksigner" sign --ks "$keystore" --ks-key-alias softsink \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD --v4-signing-enabled false \
+            --out "$package.signed" "$package"
+          rm "$keystore"
+          mv "$package.signed" "$package"
+          # Installed copies only accept updates signed with the release key.
+          "$tools/apksigner" verify --print-certs "$package" | tee "$RUNNER_TEMP/certs"
+          grep -Fx "Signer #1 certificate SHA-256 digest: $release_certificate" "$RUNNER_TEMP/certs"
       - name: Record APK checksum
         working-directory: build/release
         run: sha256sum "softsink-$SOFTSINK_VERSION-android-arm64.apk" > SHA256SUMS-android

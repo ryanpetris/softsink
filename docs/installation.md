@@ -77,23 +77,13 @@ macOS asks for camera and microphone access on first use. If either permission i
 
 ## Android
 
-Download `softsink-<version>-android-arm64.apk` from the latest release. The release APK is unsigned, so sign it with your own key using `apksigner` (from the Android SDK build-tools) before installing.
+Download `softsink-<version>-android-arm64.apk` from the latest release and install it by opening the file on the device (allow installs from that source if Android asks) or by running `adb install -r softsink-<version>-android-arm64.apk`.
 
-Create a keystore once with `keytool` (from a JDK) if you do not already have one:
+Release APKs are signed with Softsink's release key (`CN=Softsink`). To verify the signature before installing, run `apksigner verify --print-certs softsink-<version>-android-arm64.apk` (from the Android SDK build-tools) and compare the certificate's SHA-256 fingerprint with:
 
-```sh
-keytool -genkeypair -v -keystore my-release.jks -alias softsink -keyalg RSA -keysize 2048 -validity 10000
+```text
+28a14a3dcd7bc232821627c3ce3b0fd0e8e9d24a1cb55151f442fe3bebd64961
 ```
-
-Sign and verify the APK (replace `1.2.3` with the release version):
-
-```sh
-VERSION=1.2.3
-apksigner sign --ks my-release.jks --out softsink-signed.apk "softsink-$VERSION-android-arm64.apk"
-apksigner verify softsink-signed.apk
-```
-
-Install the signed APK with `adb install -r softsink-signed.apk` or by opening the file on the device. Sign future updates with the same key.
 
 Connecting and permissions:
 

@@ -94,7 +94,16 @@ python3 tools/package_android.py release
 python3 tools/check_release_archive.py "build/release/softsink-${SOFTSINK_VERSION:-0.0.0}-android-arm64.apk" "${SOFTSINK_VERSION:-0.0.0}"
 ```
 
-Build a debug-signed APK (`build/release/softsink-<version>-android-arm64-debug.apk`) for `adb install`:
+Local release builds are unsigned (the release workflow signs published APKs in CI), so a locally built release APK must be signed with your own key before Android installs it. Create a keystore once with `keytool` if needed, then sign and verify with `apksigner` (from the Android SDK build-tools):
+
+```sh
+keytool -genkeypair -v -keystore my-release.jks -alias softsink -keyalg RSA -keysize 2048 -validity 10000
+apksigner sign --ks my-release.jks --out build/release/softsink-signed.apk \
+  "build/release/softsink-${SOFTSINK_VERSION:-0.0.0}-android-arm64.apk"
+apksigner verify build/release/softsink-signed.apk
+```
+
+For local testing without a keystore, build a debug-signed APK (`build/release/softsink-<version>-android-arm64-debug.apk`) for `adb install`:
 
 ```sh
 python3 tools/package_android.py debug
