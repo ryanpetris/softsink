@@ -153,6 +153,19 @@ pub fn window_attributes(_: &ActiveEventLoop, attributes: WindowAttributes) -> W
     attributes
 }
 
+/// Lets the activity finish its first draw once a frame is presented, which
+/// replaces the splash screen with the window.
+pub fn show_window() {
+    let _ = with_activity(|env, activity| {
+        env.set_field(
+            activity,
+            jni::jni_str!("presented"),
+            jni::jni_sig!("Z"),
+            true.into(),
+        )
+    });
+}
+
 pub fn unmodified_key(event: &KeyEvent) -> Key {
     match event.logical_key.as_ref() {
         Key::Character("C" | "\u{3}") => Key::Character("c".into()),

@@ -689,6 +689,10 @@ impl Renderer {
             .submit(callback_commands.into_iter().chain([encoder.finish()]));
         let now = monotonic_now();
         self.queue.present(output);
+        #[cfg(target_os = "android")]
+        if !self.presented {
+            platform::show_window();
+        }
         self.presented = true;
         if let Some(timing) = timing {
             self.stats.record(now, timing, audio);

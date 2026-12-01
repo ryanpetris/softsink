@@ -13,6 +13,7 @@ import android.os.Bundle;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import android.view.View;
+import android.view.ViewTreeObserver;
 import android.view.WindowManager;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -24,6 +25,8 @@ public final class SoftsinkActivity extends NativeActivity {
     private static native void lifecycle(int state);
     private int resumes;
     public volatile int foregroundSession;
+    /** Set by native code once it has presented a frame. */
+    public volatile boolean presented;
 
     @Override public void onStart() {
         super.onStart();
@@ -53,6 +56,18 @@ public final class SoftsinkActivity extends NativeActivity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        // Native code renders into the window's surface, so the window reports
+        // its first draw while the surface is still empty. Holding that draw
+        // keeps the splash screen up instead of showing what is behind the
+        // window until the first frame arrives.
+        View content = findViewById(android.R.id.content);
+        content.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                if (!presented) return false;
+                content.getViewTreeObserver().removeOnPreDrawListener(this);
+                return true;
+            }
+        });
         hideBars();
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
