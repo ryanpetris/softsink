@@ -25,6 +25,8 @@ embed-resource = "3"
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }
+# Requests a low-latency output, which plays in small, regular bursts.
+cpal = { version = "0.18", features = ["realtime"] }
 jni = "0.22"
 libc = "0.2"
 winit = { version = "0.30.13", features = ["android-native-activity"] }
