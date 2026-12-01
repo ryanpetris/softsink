@@ -7,7 +7,8 @@ use egui::containers::menu::{MenuButton, MenuConfig, SubMenuButton};
 use egui::{
     Align, Align2, Button, Color32, CornerRadius, CursorIcon, Event, FontData, FontDefinitions,
     FontFamily, FontId, Frame, Id, LayerId, Margin, Order, PointerButton, Popup,
-    PopupCloseBehavior, Rect, RichText, Sense, Shadow, Slider, Stroke, TextStyle, pos2, vec2,
+    PopupCloseBehavior, Rect, RichText, Sense, Shadow, Slider, Stroke, TextStyle, UiBuilder, pos2,
+    vec2,
 };
 use egui_wgpu::ScreenDescriptor;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -20,7 +21,7 @@ use crate::orientation::{Orientation, Rotation};
 use crate::platform::{self, Shell, monotonic_now};
 use crate::render::{STALE, Sample, Stats, WINDOW};
 use crate::scale::{Geometry, Scale, View};
-use crate::settings::{Layout, Settings};
+use crate::settings::{Layout, LoadError, Settings};
 
 const HIDE_AFTER: Duration = Duration::from_secs(2);
 /// How long the copy button shows a check after a frame reaches the clipboard.
@@ -39,6 +40,8 @@ const CLICK_DISTANCE: f32 = 4.0;
 const PANEL_WIDTH: f32 = 300.0;
 const PANEL_MARGIN: f32 = 12.0;
 const PANEL_PADDING: f32 = 12.0;
+/// Width of the settings error dialog in points.
+const DIALOG_WIDTH: f32 = 360.0;
 const MENU_WIDTH: f32 = 140.0;
 const CELL_WIDTH: f32 = 60.0;
 const CELL_SPACING: f32 = 4.0;
@@ -136,6 +139,13 @@ pub struct Ui {
     shown: f32,
     /// Whether a drag on the volume slider has yet to change the level.
     volume_drag: bool,
+    /// The settings error that holds startup. A dialog shows it until the
+    /// user answers, and only the window's own controls take input until
+    /// then.
+    pub settings_error: Option<LoadError>,
+    /// Set when the user continues past the settings error with default
+    /// settings.
+    pub continue_with_defaults: bool,
 }
 
 impl Ui {
@@ -180,9 +190,27 @@ impl Ui {
             menu_open: false,
             shown: 0.0,
             volume_drag: false,
+            settings_error: None,
+            continue_with_defaults: false,
         };
         ui.update_inhibition();
         ui
+    }
+
+    /// An interface for the window while `error` holds startup. It has the
+    /// default settings and no session behind it, and its channels lead
+    /// nowhere, so it reaches no source and saves nothing.
+    pub fn blocked(error: LoadError) -> Self {
+        Self {
+            settings_error: Some(error),
+            ..Self::new(
+                mpsc::channel().0,
+                mpsc::sync_channel(1).0,
+                Settings::default(),
+                mpsc::channel().0,
+                mpsc::channel().0,
+            )
+        }
     }
 
     fn save_settings(&self) {
@@ -212,12 +240,12 @@ impl Ui {
 
     /// Inhibits screen blanking for as long as the option is on.
     fn update_inhibition(&self) {
-        let _ = self.inhibition.send(self.settings.inhibit);
+        let _ = self.inhibition.send(self.settings.keep_screen_awake);
     }
 
     pub fn forget_mode(&mut self, source: &str, mode: Mode) {
-        if self.settings.modes.get(source) == Some(&mode) {
-            self.settings.modes.remove(source);
+        if self.settings.capture_mode_by_source.get(source) == Some(&mode) {
+            self.settings.capture_mode_by_source.remove(source);
             self.save_settings();
         }
     }
@@ -226,7 +254,7 @@ impl Ui {
         self.status
             .device
             .as_ref()
-            .and_then(|source| self.settings.orientations.get(&source.name))
+            .and_then(|source| self.settings.video_orientation_by_source.get(&source.name))
             .copied()
             .unwrap_or_default()
     }
@@ -260,7 +288,7 @@ impl Ui {
     /// header above it.
     fn immersive(&self, fullscreen: bool) -> bool {
         match self.shell {
-            Shell::Custom => self.settings.layout == Layout::Immersive || fullscreen,
+            Shell::Custom => self.settings.window_layout == Layout::Immersive || fullscreen,
             Shell::Native => fullscreen,
             Shell::Mobile => true,
         }
@@ -275,20 +303,22 @@ impl Ui {
             && !window.is_maximized()
     }
 
-    /// Whether the immersive controls show. An open menu or panel keeps them
-    /// up until it closes, and closing it restarts the timeout.
+    /// Whether the immersive controls show. An open menu, the panel, or a
+    /// settings error keeps them up until it closes, and closing it restarts
+    /// the timeout.
     fn awake(&self) -> bool {
         self.last_activity.elapsed() < HIDE_AFTER
             || self.over_controls
             || self.menu_open
             || self.panel
+            || self.settings_error.is_some()
     }
 
     /// Whether the next frame draws any interface.
     pub fn visible(&self, window: &Window) -> bool {
         !self.immersive(window.fullscreen().is_some())
             || self.no_signal
-            || self.settings.stats
+            || self.settings.stats_visible
             || self.shown > 0.0
             || self.awake()
     }
@@ -309,7 +339,7 @@ impl Ui {
         mode: Mode,
     ) -> Option<Geometry> {
         Geometry::new(
-            self.settings.scale,
+            self.settings.video_scale_mode,
             video_area(top, screen),
             self.orientation().size([mode.width, mode.height]),
         )
@@ -497,7 +527,12 @@ impl Ui {
         if top == 0.0 {
             self.source_menu_open = false;
             let awake = self.awake();
-            if awake && !self.over_controls && !self.menu_open && !self.panel {
+            if awake
+                && !self.over_controls
+                && !self.menu_open
+                && !self.panel
+                && self.settings_error.is_none()
+            {
                 ctx.request_repaint_after(HIDE_AFTER.saturating_sub(self.last_activity.elapsed()));
             }
             self.shown = ctx.animate_bool_with_time(Id::unique("bar"), awake, SLIDE_SECONDS);
@@ -551,23 +586,141 @@ impl Ui {
                 FontId::proportional(18.0),
                 TEXT,
             );
-        } else if self.settings.stats
+        } else if self.settings.stats_visible
             && let Some(mode) = mode
             && let Some(toggled) =
                 readout(&ctx, top, mode, stats, &audio.readings(), &self.settings)
         {
             let open = match toggled {
-                Breakdown::Latency => &mut self.settings.breakdown,
-                Breakdown::Audio => &mut self.settings.audio_breakdown,
+                Breakdown::Latency => &mut self.settings.stats_latency_expanded,
+                Breakdown::Audio => &mut self.settings.stats_audio_expanded,
             };
             *open = !*open;
             self.save_settings();
         }
+        self.settings_error(&ctx, top);
         if let Some(edge) = self.edge {
             ctx.set_cursor_icon(resize_cursor(edge));
         }
         self.over_controls = over_controls;
         self.menu_open = Popup::is_any_open(&ctx);
+    }
+
+    /// Shows the settings error in a dialog centred under the header, over a
+    /// backdrop that keeps input from the interface, and records the answer.
+    /// The header stays clear of the backdrop so the window can still move,
+    /// resize, and close.
+    fn settings_error(&mut self, ctx: &egui::Context, top: f32) {
+        const CONTINUE: &str = "Continue with defaults";
+        const QUIT: &str = "Quit";
+        let Some(error) = &self.settings_error else {
+            return;
+        };
+        let screen = ctx.content_rect();
+        let backdrop = screen.with_min_y(screen.top() + top);
+        let width = DIALOG_WIDTH.min(backdrop.width() - 2.0 * PANEL_MARGIN);
+        let dialog = egui::Area::new(Id::unique("settings_error"))
+            // The dialog covers the bar and the panel, which are foreground
+            // areas.
+            .order(Order::Tooltip)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, top / 2.0))
+            .show(ctx, |ui| {
+                // The backdrop takes the pointer but not keyboard focus, so
+                // Tab moves only between the dialog's buttons.
+                ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(backdrop)
+                        .sense(Sense::CLICK | Sense::DRAG),
+                )
+                .set_min_size(backdrop.size());
+                ui.painter()
+                    .rect_filled(backdrop, 0.0, Color32::from_black_alpha(100));
+                overlay_frame()
+                    .inner_margin(PANEL_PADDING)
+                    .show(ui, |ui| {
+                        ui.set_width((width - 2.0 * PANEL_PADDING).max(0.0));
+                        // Text buttons have a fill at rest, which the theme
+                        // leaves off for the icon buttons.
+                        ui.visuals_mut().widgets.inactive.weak_bg_fill =
+                            Color32::from_white_alpha(14);
+                        let padding = ui.spacing().button_padding;
+                        let spacing = ui.spacing().item_spacing.y;
+                        // The buttons sit side by side when both labels fit
+                        // on one row and stack in the same order otherwise.
+                        let font = TextStyle::Button.resolve(ui.style());
+                        let sizes = [CONTINUE, QUIT].map(|label| {
+                            ui.painter()
+                                .layout_no_wrap(label.into(), font.clone(), TEXT)
+                                .size()
+                                + 2.0 * padding
+                        });
+                        let row = sizes[0].x + sizes[1].x + ui.spacing().item_spacing.x;
+                        let side_by_side = row <= ui.available_width();
+                        let rows = if side_by_side { 1.0 } else { 2.0 };
+                        let button = sizes[0].y.max(ui.spacing().interact_size.y);
+                        // The text scrolls when the window is too short for
+                        // the whole dialog. The reserve counts about one
+                        // button row for the separator.
+                        let reserved = 2.0 * (PANEL_MARGIN + PANEL_PADDING)
+                            + (rows + 1.0) * (button + spacing);
+                        egui::ScrollArea::vertical()
+                            .max_height((backdrop.height() - reserved).max(30.0))
+                            .show(ui, |ui| {
+                                // The text starts where the first button's
+                                // label does, inside the button's padding.
+                                Frame::new()
+                                    .inner_margin(Margin::symmetric(padding.x as i8, 0))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("Couldn't read config.toml")
+                                                .size(16.0)
+                                                .color(Color32::WHITE),
+                                        );
+                                        ui.label(
+                                            "Continuing uses default settings and leaves the \
+                                             file as is until Softsink next saves settings, \
+                                             which replaces it.",
+                                        );
+                                    });
+                                ui.add_space(spacing);
+                                Frame::new()
+                                    .fill(Color32::from_white_alpha(8))
+                                    .corner_radius(8)
+                                    .inner_margin(Margin::symmetric(padding.x as i8, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(error.path.to_string_lossy())
+                                                .small()
+                                                .color(WEAK),
+                                        );
+                                        ui.label(&error.detail);
+                                    });
+                            });
+                        ui.separator();
+                        let layout = if side_by_side {
+                            egui::Layout::left_to_right(Align::Min)
+                        } else {
+                            egui::Layout::top_down(Align::Min)
+                        };
+                        ui.with_layout(layout, |ui| {
+                            (ui.button(CONTINUE).clicked(), ui.button(QUIT).clicked())
+                        })
+                        .inner
+                    })
+                    .inner
+            });
+        let rect = dialog.response.rect;
+        // egui anchors the dialog using its size from the previous pass.
+        if rect.width() <= backdrop.width()
+            && rect.height() <= backdrop.height()
+            && rect.center().distance(backdrop.center()) > 1.0
+        {
+            ctx.request_discard("Recenter the resized settings error");
+        }
+        let (proceed, quit) = dialog.inner;
+        self.continue_with_defaults |= proceed;
+        self.quit |= quit;
     }
 
     fn header(
@@ -594,8 +747,9 @@ impl Ui {
                 let custom = self.shell == Shell::Custom;
                 // Sensing clicks as well makes egui wait for pointer movement
                 // before the drag starts, so a press on a header button stays
-                // a click.
-                let sense = Sense::click_and_drag();
+                // a click. Keyboard focus belongs to the settings error
+                // dialog alone.
+                let sense = Sense::CLICK | Sense::DRAG;
                 let drag = custom.then(|| ui.interact(ui.max_rect(), Id::unique("header"), sense));
                 // Reserve space for the window buttons so the volume slider
                 // can shrink to the width left by the menus.
@@ -614,11 +768,16 @@ impl Ui {
                         }
                         ui.add_space(8.0);
                     }
+                    // The rest of the header belongs to the app, which a
+                    // settings error holds until the user answers it.
+                    if self.settings_error.is_some() {
+                        hold_for_settings_error(ui);
+                    }
                     if icon_button(ui, icon::CORNERS_OUT, false).clicked() {
                         toggle_fullscreen(window);
                     }
                     if custom && icon_button(ui, icon::MONITOR_PLAY, false).clicked() {
-                        self.settings.layout = Layout::Immersive;
+                        self.settings.window_layout = Layout::Immersive;
                         self.save_settings();
                     }
                     ui.add_space(8.0);
@@ -659,6 +818,7 @@ impl Ui {
                 if let Some(drag) = &drag
                     && drag.secondary_clicked()
                     && let Some(pos) = drag.interact_pointer_pos()
+                    && self.on_title_bar(pos)
                 {
                     let scale = ui.ctx().pixels_per_point();
                     window.show_window_menu(PhysicalPosition::new(pos.x * scale, pos.y * scale));
@@ -748,6 +908,11 @@ impl Ui {
             .constrain(false)
             .show(ctx, |ui| {
                 overlay_frame().inner_margin(6).show(ui, |ui| {
+                    // A settings error covers the bar, so its controls only
+                    // look disabled here.
+                    if self.settings_error.is_some() {
+                        hold_for_settings_error(ui);
+                    }
                     ui.horizontal(|ui| {
                         if icon_button(ui, icon::SLIDERS_HORIZONTAL, self.panel).clicked() {
                             self.panel = !self.panel;
@@ -762,8 +927,8 @@ impl Ui {
                         match self.shell {
                             Shell::Custom => {
                                 if icon_button(ui, icon::APP_WINDOW, false).clicked() {
-                                    if self.settings.layout != Layout::Framed {
-                                        self.settings.layout = Layout::Framed;
+                                    if self.settings.window_layout != Layout::Framed {
+                                        self.settings.window_layout = Layout::Framed;
                                         self.save_settings();
                                     }
                                     platform::set_fullscreen(window, false);
@@ -901,8 +1066,8 @@ impl Ui {
                 if !current {
                     let _ = self.commands.send(Command::Device(source.clone()));
                 }
-                if self.settings.source.as_deref() != Some(&source.name) {
-                    self.settings.source = Some(source.name.clone());
+                if self.settings.preferred_capture_source.as_deref() != Some(&source.name) {
+                    self.settings.preferred_capture_source = Some(source.name.clone());
                     self.save_settings();
                 }
             }
@@ -911,43 +1076,48 @@ impl Ui {
 
     fn options(&mut self, ui: &mut egui::Ui, audio: &Audio) {
         if ui
-            .add(Button::selectable(self.settings.stats, "Show stats"))
+            .add(Button::selectable(
+                self.settings.stats_visible,
+                "Show stats",
+            ))
             .clicked()
         {
-            self.settings.stats = !self.settings.stats;
+            self.settings.stats_visible = !self.settings.stats_visible;
             self.save_settings();
         }
         if ui
             .add(Button::selectable(
-                self.settings.inhibit,
+                self.settings.keep_screen_awake,
                 "Keep screen awake",
             ))
             .clicked()
         {
-            self.settings.inhibit = !self.settings.inhibit;
+            self.settings.keep_screen_awake = !self.settings.keep_screen_awake;
             self.save_settings();
             self.update_inhibition();
         }
         if ui
             .add(Button::selectable(
-                self.settings.mute_on_connect,
+                self.settings.audio_mute_playback_on_connect,
                 "Mute playback on connect",
             ))
             .clicked()
         {
-            self.settings.mute_on_connect = !self.settings.mute_on_connect;
+            self.settings.audio_mute_playback_on_connect =
+                !self.settings.audio_mute_playback_on_connect;
             self.save_settings();
         }
         if ui
             .add(Button::selectable(
-                self.settings.force_software_volume,
+                self.settings.audio_software_controls_only,
                 "Force software volume",
             ))
             .clicked()
         {
-            self.settings.force_software_volume = !self.settings.force_software_volume;
+            self.settings.audio_software_controls_only =
+                !self.settings.audio_software_controls_only;
             self.save_settings();
-            audio.force_software(self.settings.force_software_volume);
+            audio.force_software(self.settings.audio_software_controls_only);
         }
     }
 
@@ -958,9 +1128,15 @@ impl Ui {
     /// playback.
     fn audio_controls(&mut self, ui: &mut egui::Ui, audio: &Audio, width: f32, unavailable: bool) {
         let readings = audio.readings();
-        let mut volume = crate::audio::unit(readings.level.unwrap_or(self.settings.volume));
-        let mut muted =
-            readings.muted_on_connect || readings.input_muted.unwrap_or(self.settings.muted);
+        let mut volume = crate::audio::unit(
+            readings
+                .level
+                .unwrap_or(self.settings.audio_software_volume),
+        );
+        let mut muted = readings.muted_on_connect
+            || readings
+                .input_muted
+                .unwrap_or(self.settings.audio_software_muted);
         let glyph = if unavailable {
             icon::SPEAKER_X
         } else if muted {
@@ -993,7 +1169,7 @@ impl Ui {
                 if readings.level.is_some() {
                     audio.set_level(volume);
                 } else {
-                    self.settings.volume = volume;
+                    self.settings.audio_software_volume = volume;
                 }
             }
             if clicked || slider.changed() {
@@ -1006,9 +1182,12 @@ impl Ui {
                         audio.set_input_muted(muted)
                     }
                     Some(_) => {}
-                    None => self.settings.muted = muted,
+                    None => self.settings.audio_software_muted = muted,
                 }
-                audio.set_gain(self.settings.volume, self.settings.muted);
+                audio.set_gain(
+                    self.settings.audio_software_volume,
+                    self.settings.audio_software_muted,
+                );
                 audio.listen(
                     readings.level.map(|_| volume),
                     readings.input_muted.is_some(),
@@ -1026,14 +1205,14 @@ impl Ui {
     fn scales(&mut self, ui: &mut egui::Ui, geometry: Option<Geometry>) {
         let zoom = geometry.and_then(|geometry| geometry.zoom_label(self.view));
         for scale in Scale::ALL {
-            let selected = self.settings.scale == scale;
+            let selected = self.settings.video_scale_mode == scale;
             let label = if selected {
                 zoom.as_deref().unwrap_or(scale.name())
             } else {
                 scale.name()
             };
             if ui.add(Button::selectable(selected, label)).clicked() && !selected {
-                self.settings.scale = scale;
+                self.settings.video_scale_mode = scale;
                 self.view = View::default();
                 self.save_settings();
             }
@@ -1083,10 +1262,12 @@ impl Ui {
         {
             self.view = View::default();
             if orientation == Orientation::default() {
-                self.settings.orientations.remove(&source.name);
+                self.settings
+                    .video_orientation_by_source
+                    .remove(&source.name);
             } else {
                 self.settings
-                    .orientations
+                    .video_orientation_by_source
                     .insert(source.name.clone(), orientation);
             }
             self.save_settings();
@@ -1161,7 +1342,9 @@ impl Ui {
                             && let Some(source) = &self.status.device
                         {
                             let _ = self.commands.send(Command::Mode(source.clone(), mode));
-                            self.settings.modes.insert(source.name.clone(), mode);
+                            self.settings
+                                .capture_mode_by_source
+                                .insert(source.name.clone(), mode);
                             self.save_settings();
                         }
                     }
@@ -1362,6 +1545,14 @@ fn resize_cursor(edge: ResizeDirection) -> CursorIcon {
     }
 }
 
+/// Disables the rest of `ui` while a settings error holds the app. Controls
+/// that also disable themselves, such as those that need a source, keep the
+/// same dimming rather than fading twice, so everything held looks alike.
+fn hold_for_settings_error(ui: &mut egui::Ui) {
+    ui.disable();
+    ui.visuals_mut().disabled_alpha = 1.0;
+}
+
 fn icon_button(ui: &mut egui::Ui, glyph: &str, selected: bool) -> egui::Response {
     ui.add(glyph_button(glyph, selected))
 }
@@ -1375,9 +1566,13 @@ fn icon_menu(ui: &mut egui::Ui, glyph: &str, contents: impl FnOnce(&mut egui::Ui
         .is_some()
 }
 
+/// An icon button. Icon buttons take no keyboard focus, which belongs to the
+/// settings error dialog alone.
 fn glyph_button(glyph: &str, selected: bool) -> Button<'_> {
     let font = FontId::new(ICON_SIZE, FontFamily::Name(ICON_FONT.into()));
-    Button::selectable(selected, RichText::new(glyph).font(font)).min_size(vec2(34.0, 30.0))
+    Button::selectable(selected, RichText::new(glyph).font(font))
+        .min_size(vec2(34.0, 30.0))
+        .sense(Sense::CLICK)
 }
 
 fn close_button(ui: &mut egui::Ui) -> egui::Response {
@@ -1411,11 +1606,9 @@ enum Breakdown {
     Audio,
 }
 
-/// Shows the readout, with the parts of the latency under it while the
-/// `breakdown` setting is on and what the volume and mute act on under the
-/// Audio row while `audio_breakdown` is on, and returns the row whose label
-/// or arrow was clicked. The audio rows follow `audio` as it is now, while
-/// the audio figures come from `stats`.
+/// Shows the stats readout and returns the row the user toggled, if any.
+/// Expanded audio rows show the current controls from `audio` and use
+/// `stats` for the buffer depth and underruns.
 fn readout(
     ctx: &egui::Context,
     top: f32,
@@ -1424,7 +1617,7 @@ fn readout(
     audio: &Readings,
     settings: &Settings,
 ) -> Option<Breakdown> {
-    let forced = settings.force_software_volume;
+    let forced = settings.audio_software_controls_only;
     // Figures from a source that stopped sending frames show as placeholders.
     let fresh = stats
         .last_present
@@ -1519,7 +1712,7 @@ fn readout(
                     }
                 });
                 for (name, indent, spread) in rows {
-                    if indent > 0.0 && !settings.breakdown {
+                    if indent > 0.0 && !settings.stats_latency_expanded {
                         continue;
                     }
                     ui.horizontal(|ui| {
@@ -1579,7 +1772,10 @@ fn readout(
                         ("Volume", kind(audio.level.is_some())),
                         ("Mute", kind(audio.input_muted.is_some())),
                     ];
-                    for (name, kind) in controls.into_iter().filter(|_| settings.audio_breakdown) {
+                    for (name, kind) in controls
+                        .into_iter()
+                        .filter(|_| settings.stats_audio_expanded)
+                    {
                         ui.horizontal(|ui| {
                             ui.add_space(INDENT);
                             cell(ui, name, label - INDENT, Align2::LEFT_TOP, WEAK);
@@ -1618,13 +1814,19 @@ fn readout(
     // around it. Only the "Latency" and "Audio" labels and the arrows after
     // them, in areas of their own drawn just above the readout, take clicks.
     let layer = readout.response.layer_id;
-    let latency = arrow_toggle(ctx, "breakdown", toggle, settings.breakdown, layer);
+    let latency = arrow_toggle(
+        ctx,
+        "breakdown",
+        toggle,
+        settings.stats_latency_expanded,
+        layer,
+    );
     let audio = audio_toggle.is_some_and(|rect| {
         arrow_toggle(
             ctx,
             "audio_breakdown",
             rect,
-            settings.audio_breakdown,
+            settings.stats_audio_expanded,
             layer,
         )
     });
@@ -1801,6 +2003,8 @@ pub fn theme(ctx: &egui::Context) {
         .families
         .insert(FontFamily::Name(ICON_FONT.into()), vec![ICON_FONT.into()]);
     ctx.set_fonts(fonts);
+    // Zoom shortcuts belong to the video, so egui never scales the interface.
+    ctx.options_mut(|options| options.zoom_with_keyboard = false);
     if platform::SHELL == Shell::Mobile {
         ctx.options_mut(|options| options.input_options.max_click_dist = TAP_SLOP);
     }
@@ -2254,6 +2458,156 @@ mod tests {
         );
     }
 
+    fn blocked_ui() -> Ui {
+        Ui::blocked(LoadError {
+            path: "config.toml".into(),
+            detail: "Line 1, column 20: invalid basic string, expected `\"`".into(),
+        })
+    }
+
+    #[test]
+    fn settings_error_starts_centred_under_the_header_at_any_size() {
+        let mut ui = blocked_ui();
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        for size in [vec2(1280.0, 900.0), vec2(640.0, 360.0), vec2(1280.0, 900.0)] {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+            let backdrop = screen.with_min_y(HEADER_HEIGHT);
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |root| ui.settings_error(root.ctx(), HEADER_HEIGHT),
+            )
+            .drop_without_applying_deltas();
+            let dialog = ctx
+                .memory(|memory| memory.area_rect(Id::unique("settings_error")))
+                .unwrap();
+            assert!(
+                dialog.center().distance(backdrop.center()) <= 1.0,
+                "{dialog:?} in {backdrop:?}"
+            );
+            assert!(backdrop.contains_rect(dialog), "{dialog:?} in {backdrop:?}");
+        }
+    }
+
+    #[test]
+    fn settings_error_keeps_input_from_all_but_the_header() {
+        let mut ui = blocked_ui();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 360.0));
+        let header = Rect::from_min_size(pos2(600.0, 5.0), vec2(30.0, 30.0));
+        let body = Rect::from_min_size(pos2(5.0, 320.0), vec2(30.0, 30.0));
+        let mut pass = |events| {
+            let mut clicked = [false; 2];
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    for (rect, clicked) in [header, body].into_iter().zip(&mut clicked) {
+                        *clicked = root.put(rect, Button::new("")).clicked();
+                    }
+                    ui.settings_error(root.ctx(), HEADER_HEIGHT);
+                },
+            )
+            .drop_without_applying_deltas();
+            clicked
+        };
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        pass(vec![]);
+        for (rect, expected) in [(header, [true, false]), (body, [false, false])] {
+            let pos = rect.center();
+            pass(vec![egui::Event::PointerMoved(pos)]);
+            pass(vec![press(pos, true)]);
+            assert_eq!(pass(vec![press(pos, false)]), expected);
+        }
+        assert!(!ui.quit && !ui.continue_with_defaults);
+    }
+
+    #[test]
+    fn settings_error_buttons_alone_take_keyboard_focus() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 360.0));
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for (tabs, continued) in [(1, true), (2, false), (3, true)] {
+            let mut ui = blocked_ui();
+            let ctx = egui::Context::default();
+            let mut pass = |events| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |root| {
+                        // An icon button stands in for the header's window
+                        // buttons.
+                        assert!(!close_button(root).clicked());
+                        ui.settings_error(root.ctx(), HEADER_HEIGHT);
+                    },
+                )
+                .drop_without_applying_deltas();
+            };
+            pass(vec![]);
+            for _ in 0..tabs {
+                pass(vec![key(egui::Key::Tab)]);
+                pass(vec![]);
+            }
+            pass(vec![key(egui::Key::Enter)]);
+            assert_eq!(
+                (ui.continue_with_defaults, ui.quit),
+                (continued, !continued),
+                "{tabs} tabs"
+            );
+        }
+    }
+
+    #[test]
+    fn controls_held_by_a_settings_error_dim_once() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |root| {
+            let disabled = root
+                .add_enabled_ui(false, |ui| ui.painter().opacity())
+                .inner;
+            root.scope(|ui| {
+                hold_for_settings_error(ui);
+                assert_eq!(ui.painter().opacity(), disabled);
+                let nested = ui.add_enabled_ui(false, |ui| ui.painter().opacity());
+                assert_eq!(nested.inner, disabled);
+            });
+            let nested = root
+                .add_enabled_ui(false, |ui| {
+                    ui.add_enabled_ui(false, |ui| ui.painter().opacity()).inner
+                })
+                .inner;
+            assert!(nested < disabled);
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn settings_error_keeps_the_immersive_controls_up() {
+        let mut ui = blocked_ui();
+        ui.last_activity -= 2 * HIDE_AFTER;
+        assert!(ui.awake());
+        ui.settings_error = None;
+        assert!(!ui.awake());
+    }
+
     #[test]
     fn portrait_panel_stays_above_the_mobile_bar() {
         let mut ui = test_ui();
@@ -2314,7 +2668,7 @@ mod tests {
             (Shell::Mobile, Layout::Framed, false, true),
         ] {
             ui.shell = shell;
-            ui.settings.layout = layout;
+            ui.settings.window_layout = layout;
             assert_eq!(
                 ui.immersive(fullscreen),
                 immersive,
@@ -2440,7 +2794,7 @@ mod tests {
         assert_eq!(states.try_recv(), Ok(true));
         ui.set_status(Status::default());
         assert!(states.try_recv().is_err());
-        ui.settings.inhibit = false;
+        ui.settings.keep_screen_awake = false;
         ui.update_inhibition();
         assert_eq!(states.try_recv(), Ok(false));
     }

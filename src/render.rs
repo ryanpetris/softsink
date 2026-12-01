@@ -703,7 +703,7 @@ impl Renderer {
         // stop, which needs one redraw when they go stale.
         let stale = self
             .last_frame
-            .filter(|at| ui.settings.stats && at.elapsed() < STALE)
+            .filter(|at| ui.settings.stats_visible && at.elapsed() < STALE)
             .map(|at| at + STALE);
         next.into_iter().chain(stale).min()
     }
