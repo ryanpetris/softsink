@@ -1,6 +1,6 @@
 use std::sync::mpsc::Receiver;
 
-/// Keeps the screen on while capture is active. The activity sets the window
+/// Keeps the screen on while the option is on. The activity sets the window
 /// flag itself because `AndroidApp::set_window_flags` waits for a write lock
 /// that the event loop holds for reading while it dispatches events.
 pub fn run(states: Receiver<bool>) {

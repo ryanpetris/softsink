@@ -1,4 +1,4 @@
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 use zbus::{Connection, block_on, connection::Builder};
@@ -18,7 +18,7 @@ impl<'a> Inhibitor<'a> {
             PATH,
             Some(SERVICE),
             "Inhibit",
-            &("Softsink", "Showing video"),
+            &("Softsink", "Keep screen awake"),
         ))?
         .body()
         .deserialize()?;
@@ -50,15 +50,34 @@ pub fn run(states: Receiver<bool>) {
             return;
         }
     };
+    let mut wanted = false;
     let mut inhibitor = None;
-    while let Ok(running) = states.recv() {
-        if running && inhibitor.is_none() {
+    let mut reported = false;
+    loop {
+        // A failed request is retried, as the screensaver service can start
+        // after Softsink does when both start with the session.
+        let next = if wanted && inhibitor.is_none() {
+            states.recv_timeout(Duration::from_secs(5))
+        } else {
+            states.recv().map_err(RecvTimeoutError::from)
+        };
+        match next {
+            Ok(state) => wanted = state,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if !wanted {
+            inhibitor = None;
+            reported = false;
+        } else if inhibitor.is_none() {
             match Inhibitor::acquire(&connection) {
                 Ok(held) => inhibitor = Some(held),
-                Err(error) => eprintln!("Could not inhibit screen blanking: {error}"),
+                Err(error) if !reported => {
+                    eprintln!("Could not inhibit screen blanking: {error}");
+                    reported = true;
+                }
+                Err(_) => {}
             }
-        } else if !running {
-            inhibitor = None;
         }
     }
 }

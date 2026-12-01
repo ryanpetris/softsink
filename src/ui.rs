@@ -79,9 +79,6 @@ pub struct Ui {
     scan: SyncSender<()>,
     save: Sender<Settings>,
     inhibition: Sender<bool>,
-    /// Whether a capture mode is streaming. Screen blanking is inhibited while
-    /// this and `settings.inhibit` are both set.
-    streaming: bool,
     source_menu_open: bool,
     panel: bool,
     last_activity: Instant,
@@ -93,6 +90,8 @@ pub struct Ui {
     over_controls: bool,
     menu_open: bool,
     shown: f32,
+    /// Whether a drag on the volume slider has yet to change the level.
+    volume_drag: bool,
 }
 
 impl Ui {
@@ -103,7 +102,7 @@ impl Ui {
         save: Sender<Settings>,
         inhibition: Sender<bool>,
     ) -> Self {
-        Self {
+        let ui = Self {
             shell: platform::SHELL,
             status: Status::default(),
             last_device: None,
@@ -120,7 +119,6 @@ impl Ui {
             scan,
             save,
             inhibition,
-            streaming: false,
             source_menu_open: false,
             panel: false,
             last_activity: Instant::now(),
@@ -128,7 +126,10 @@ impl Ui {
             over_controls: false,
             menu_open: false,
             shown: 0.0,
-        }
+            volume_drag: false,
+        };
+        ui.update_inhibition();
+        ui
     }
 
     fn save_settings(&self) {
@@ -148,10 +149,6 @@ impl Ui {
             self.view = View::default();
         }
         self.no_signal = status.device.is_none();
-        if status.mode.is_some() {
-            self.streaming = true;
-            self.update_inhibition();
-        }
         self.status = status;
     }
 
@@ -160,15 +157,9 @@ impl Ui {
         let _ = self.commands.send(Command::Active(active));
     }
 
-    pub fn stopped(&mut self) {
-        self.streaming = false;
-        self.update_inhibition();
-    }
-
+    /// Inhibits screen blanking for as long as the option is on.
     fn update_inhibition(&self) {
-        let _ = self
-            .inhibition
-            .send(self.streaming && self.settings.inhibit);
+        let _ = self.inhibition.send(self.settings.inhibit);
     }
 
     pub fn forget_mode(&mut self, source: &str, mode: Mode) {
@@ -781,15 +772,17 @@ impl Ui {
         }
     }
 
-    /// Shows the mute button and a volume slider up to `width` wide, or both
-    /// disabled when the source's audio is unavailable. The slider sets the
-    /// gain as it moves and saves the volume when the drag ends, so the
-    /// settings file is not written on every step.
+    /// Shows the mute button and volume slider. Where the paired input has
+    /// a recording level or mute of its own, they set that, so other
+    /// programs recording the card hear the same; otherwise they set
+    /// Softsink's playback.
     fn audio_controls(&mut self, ui: &mut egui::Ui, audio: &Audio, width: f32, unavailable: bool) {
-        let volume = self.settings.volume;
+        let readings = audio.readings();
+        let mut volume = readings.level.unwrap_or(self.settings.volume);
+        let mut muted = readings.input_muted.unwrap_or(self.settings.muted);
         let glyph = if unavailable {
             icon::SPEAKER_X
-        } else if self.settings.muted {
+        } else if muted {
             icon::SPEAKER_SLASH
         } else if volume == 0.0 {
             icon::SPEAKER_NONE
@@ -799,23 +792,46 @@ impl Ui {
             icon::SPEAKER_HIGH
         };
         ui.add_enabled_ui(!unavailable, |ui| {
-            if icon_button(ui, glyph, false).clicked() {
-                self.settings.muted = !self.settings.muted;
-                audio.set_gain(self.settings.volume, self.settings.muted);
-                self.save_settings();
+            let clicked = icon_button(ui, glyph, false).clicked();
+            if clicked {
+                muted = !muted;
             }
             ui.spacing_mut().slider_width = width.min(ui.available_width());
             let slider = ui.add(
-                Slider::new(&mut self.settings.volume, 0.0..=1.0)
+                Slider::new(&mut volume, 0.0..=1.0)
                     .show_value(false)
                     .trailing_fill(true),
             );
+            if slider.drag_started() {
+                self.volume_drag = true;
+            }
             if slider.changed() {
                 // Moving the slider is a request to hear the result.
-                self.settings.muted = false;
+                muted = false;
+                if readings.level.is_some() {
+                    audio.set_level(volume);
+                } else {
+                    self.settings.volume = volume;
+                }
+            }
+            if clicked || slider.changed() {
+                // A new slider gesture unmutes even an input muted elsewhere
+                // since the last reading. A drag can start on the thumb
+                // without changing the level until it moves.
+                let gesture = slider.changed() && (self.volume_drag || !slider.dragged());
+                match readings.input_muted {
+                    Some(input_muted) if input_muted != muted || gesture => {
+                        audio.set_input_muted(muted)
+                    }
+                    Some(_) => {}
+                    None => self.settings.muted = muted,
+                }
                 audio.set_gain(self.settings.volume, self.settings.muted);
             }
-            if slider.drag_stopped() {
+            if slider.changed() || slider.drag_stopped() {
+                self.volume_drag = false;
+            }
+            if clicked || slider.drag_stopped() {
                 self.save_settings();
             }
         });
@@ -1975,36 +1991,17 @@ mod tests {
     }
 
     #[test]
-    fn screen_blanking_is_inhibited_while_streaming_with_the_option_on() {
+    fn screen_blanking_is_inhibited_whenever_the_option_is_on() {
         let (commands, _) = std::sync::mpsc::channel();
         let (scan, _) = std::sync::mpsc::sync_channel(1);
         let (save, _) = std::sync::mpsc::channel();
         let (inhibition, states) = std::sync::mpsc::channel();
         let mut ui = Ui::new(commands, scan, Settings::default(), save, inhibition);
-        let streaming = Status {
-            mode: Some(Mode {
-                pixel: crate::decode::PixelFormat::Mjpeg,
-                width: 100,
-                height: 100,
-                interval: ModeInterval {
-                    numerator: 1,
-                    denominator: 60,
-                },
-            }),
-            ..Default::default()
-        };
-
-        ui.set_status(streaming.clone());
         assert_eq!(states.try_recv(), Ok(true));
+        ui.set_status(Status::default());
+        assert!(states.try_recv().is_err());
         ui.settings.inhibit = false;
         ui.update_inhibition();
         assert_eq!(states.try_recv(), Ok(false));
-        ui.set_status(streaming);
-        assert_eq!(states.try_recv(), Ok(false));
-        ui.settings.inhibit = true;
-        ui.stopped();
-        assert_eq!(states.try_recv(), Ok(false));
-        ui.set_status(Status::default());
-        assert!(states.try_recv().is_err());
     }
 }

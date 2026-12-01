@@ -35,7 +35,7 @@
 - **Flexible scaling**: Choose **Fit**, **Fill**, **Stretch**, **Integer**, or **1:1** pixel scaling. Zoom in **Fit**, **Fill**, or **Integer**, and pan whenever **Fit**, **Fill**, **Integer**, or **1:1** crops the picture.
 - **Orientation controls**: Rotate or mirror the video, and Softsink saves the orientation per capture device.
 - **Live performance overlay**: Toggle **Show stats** for presented FPS, rolling latency and frame-time graphs, an expandable Transfer/Decode/Render breakdown, and audio buffer health.
-- **Plug-and-play**: Automatically picks the best capture mode, remembers per-device preferences, recovers from unplugs or stream errors, and inhibits screen blanking while video is live by default.
+- **Plug-and-play**: Automatically picks the best capture mode, remembers per-device preferences, recovers from unplugs or stream errors, and keeps the screen awake by default while Softsink runs.
 
 ## Quick Start
 

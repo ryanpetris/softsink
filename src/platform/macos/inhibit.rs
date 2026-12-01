@@ -16,7 +16,7 @@ impl Assertion {
             IOPMAssertionCreateWithName(
                 Some(&CFString::from_static_str("PreventUserIdleDisplaySleep")),
                 kIOPMAssertionLevelOn,
-                Some(&CFString::from_static_str("Showing video")),
+                Some(&CFString::from_static_str("Keep screen awake")),
                 &mut id,
             )
         };

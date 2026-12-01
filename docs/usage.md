@@ -75,7 +75,7 @@ Use the header bar's **Orientation** menu or the side panel's **Orientation** se
 Audio passthrough is enabled by default. Softsink finds the audio input belonging to the same capture card as the active video source and plays it to the default system output (PipeWire on Linux, WASAPI on Windows, Core Audio on macOS, and AAudio on Android). Audio starts and stops with the video stream.
 
 - **Adaptive sync**: Keeps roughly 10 ms of audio buffered and subtly adjusts the resampling rate to absorb clock drift between the capture card and the output.
-- **Controls**: Mute and volume changes take effect immediately, and moving the volume slider unmutes.
+- **Controls**: Mute and volume changes take effect immediately, and moving the volume slider unmutes. The volume slider and mute button each use the capture card's system input control when the operating system provides one: always on Windows; on Linux when the card's active audio profile has an input route Softsink can control (for example, not under a pro-audio profile); and on macOS when the card exposes that control. With a system control, Softsink shows and sets the same recording level or mute as system sound settings and follows changes made there. Other programs recording from the card get the same level and mute. Softsink keeps the balance between the card's channels when changing the level, and it does not save, restore, or set defaults for those values. When the system provides no such control (on Android, and on Linux or macOS when the card lacks one), the slider or mute button sets Softsink's own playback volume or mute, saved in the `volume` and `muted` settings.
 - **Missing or unavailable audio**: If a source has no paired audio input, Softsink hides the audio controls. If the source has an audio input that cannot start (including a 5-second startup timeout) or stops, the mute button shows a dimmed speaker with an X and the volume slider is disabled while Softsink retries about once per second.
 
 ## Stats Readout
@@ -93,7 +93,7 @@ Before initial figures arrive, or whenever no frame has been presented for more 
 
 ## Screen Blanking
 
-By default, while video streams, Softsink inhibits screen blanking (`org.freedesktop.ScreenSaver` on the session D-Bus on Linux, `SetThreadExecutionState` on Windows, an IOKit display sleep assertion on macOS, and `KEEP_SCREEN_ON` on Android). It releases the hold when capture stops, when you turn the option off, when Android moves the app to the background, or when Softsink exits.
+While **Keep screen awake** is on (the default), Softsink inhibits screen blanking for as long as it runs, even when no capture device is connected or no video is streaming. It uses `org.freedesktop.ScreenSaver` on the session D-Bus on Linux, `SetThreadExecutionState` on Windows, an IOKit display sleep assertion on macOS, and `KEEP_SCREEN_ON` on Android. Softsink releases the hold when you turn the option off or when it exits. On Android, `KEEP_SCREEN_ON` applies to Softsink's window, so it takes effect only while the app is in the foreground.
 
 Turn off **Keep screen awake** under **Options** in the header bar or side panel to let the screen blank. The toggle and saved setting always reflect your choice, even when the platform's sleep-inhibition service is unavailable.
 
@@ -116,6 +116,6 @@ Settings are stored by platform:
 | `window_size` | Logical `[width, height]`, tracked while unmaximized and non-fullscreen on desktop and saved on exit |
 | `stats` | Whether the stats readout is enabled |
 | `breakdown` | Whether the latency breakdown is expanded in the stats readout |
-| `inhibit` | Whether Softsink inhibits screen blanking while video streams, `true` by default |
-| `muted` | Audio mute state |
-| `volume` | Audio volume (`0.0` to `1.0`), saved when a slider drag ends |
+| `inhibit` | Whether Softsink inhibits screen blanking while running, `true` by default |
+| `muted` | Whether Softsink's own playback is muted; used only when the system has no mute control for the capture card's input |
+| `volume` | Softsink's own playback volume (`0.0` to `1.0`), saved when a slider drag ends; used only when the system has no recording level control for the capture card's input |

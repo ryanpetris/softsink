@@ -3,7 +3,29 @@ use cpal::traits::HostTrait;
 use cpal::{Device, DeviceId, Host};
 use std::error::Error;
 
-type InputResult = Result<(Device, Host), Box<dyn Error>>;
+type InputResult = Result<(Device, Host, Option<InputLevel>), Box<dyn Error>>;
+
+/// The paired input's own recording level and mute, which this platform
+/// does not control.
+pub enum InputLevel {}
+
+impl InputLevel {
+    pub fn volume(&self) -> Option<f32> {
+        match *self {}
+    }
+
+    pub fn muted(&self) -> Option<bool> {
+        match *self {}
+    }
+
+    pub fn set_volume(&self, _: f32) {
+        match *self {}
+    }
+
+    pub fn set_muted(&self, _: bool) {
+        match *self {}
+    }
+}
 
 fn audio_input(source: &Source) -> Option<DeviceId> {
     let id = super::with_activity(|env, activity| {
@@ -32,6 +54,7 @@ pub fn paired_input(source: &Source) -> Option<impl FnOnce() -> InputResult> {
             host.device_by_id(&id)
                 .ok_or("USB audio input disconnected")?,
             host,
+            None,
         ))
     })
 }

@@ -48,6 +48,8 @@ pub struct Renderer {
     last_frame: Option<Instant>,
     /// Whether the window's corners are rounded.
     rounded: bool,
+    /// Whether a frame has reached the surface.
+    pub presented: bool,
 }
 
 struct Video {
@@ -475,6 +477,7 @@ impl Renderer {
             stats: Stats::default(),
             last_frame: None,
             rounded: false,
+            presented: false,
         };
         renderer.resize(size);
         Ok(renderer)
@@ -686,6 +689,7 @@ impl Renderer {
             .submit(callback_commands.into_iter().chain([encoder.finish()]));
         let now = monotonic_now();
         self.queue.present(output);
+        self.presented = true;
         if let Some(timing) = timing {
             self.stats.record(now, timing, audio);
             self.last_frame = Some(Instant::now());

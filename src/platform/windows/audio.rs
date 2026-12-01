@@ -15,22 +15,60 @@ use windows::Win32::Devices::Properties::{
     DEVPROPTYPE,
 };
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::IMMDevice;
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToGUID};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, STGM_READ};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoInitializeEx, STGM_READ,
+};
 use windows::core::{GUID, HSTRING, PWSTR};
 
 use crate::capture::Source;
 
-type InputResult = Result<(Device, Host), Box<dyn Error>>;
+type InputResult = Result<(Device, Host, Option<InputLevel>), Box<dyn Error>>;
+
+/// The capture endpoint's recording level and mute, as Sound settings shows
+/// them.
+pub struct InputLevel(IAudioEndpointVolume);
+
+impl InputLevel {
+    fn of(device: &Device) -> Option<Self> {
+        let DeviceInner::Wasapi(device) = device.as_inner();
+        let endpoint = device.immdevice()?;
+        unsafe { endpoint.Activate(CLSCTX_ALL, None) }
+            .ok()
+            .map(Self)
+    }
+
+    pub fn volume(&self) -> Option<f32> {
+        unsafe { self.0.GetMasterVolumeLevelScalar() }.ok()
+    }
+
+    pub fn muted(&self) -> Option<bool> {
+        unsafe { self.0.GetMute() }
+            .ok()
+            .map(|muted| muted.as_bool())
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        let _ = unsafe { self.0.SetMasterVolumeLevelScalar(volume, std::ptr::null()) };
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        let _ = unsafe { self.0.SetMute(muted, std::ptr::null()) };
+    }
+}
 
 pub fn has_sound_card(source: &Source) -> bool {
     matching_input(source).is_some()
 }
 
 pub fn paired_input(source: &Source) -> Option<impl FnOnce() -> InputResult> {
-    let input = matching_input(source)?;
-    Some(move || Ok(input))
+    let (device, host) = matching_input(source)?;
+    Some(move || {
+        let level = InputLevel::of(&device);
+        Ok((device, host, level))
+    })
 }
 
 fn video_container(source: &Source) -> Option<GUID> {

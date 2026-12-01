@@ -18,7 +18,7 @@ use rubato::{
 };
 
 use crate::capture::Source;
-use crate::platform::audio::{has_sound_card, paired_input};
+use crate::platform::audio::{InputLevel, has_sound_card, paired_input};
 
 const BUFFER_FRAMES: usize = 256;
 // A larger cushion tolerates more scheduling jitter at the cost of audio latency.
@@ -38,11 +38,43 @@ struct Session {
     failed: AtomicBool,
     depth_ms: AtomicU32,
     underruns: AtomicU32,
+    /// Whether the platform controls the paired input's own recording
+    /// level, which then takes the place of the software volume.
+    has_level: AtomicBool,
+    level: AtomicU32,
+    /// Whether the platform controls the paired input's own mute, which
+    /// then takes the place of the software mute.
+    has_mute: AtomicBool,
+    input_muted: AtomicBool,
 }
 
 impl Session {
     fn stopped(&self) -> bool {
         self.cancelled.load(Relaxed) || self.failed.load(Relaxed)
+    }
+
+    /// Shows a level for a control `show` found, without claiming one.
+    fn show_level(&self, volume: f32) {
+        self.level.store(volume.to_bits(), Relaxed);
+    }
+
+    /// Shows a mute for a control `show` found, without claiming one.
+    fn show_mute(&self, muted: bool) {
+        self.input_muted.store(muted, Relaxed);
+    }
+
+    /// Publishes what `level` reports and which controls it has.
+    fn show(&self, level: Option<&InputLevel>) {
+        let volume = level.and_then(InputLevel::volume);
+        if let Some(volume) = volume {
+            self.show_level(volume);
+        }
+        self.has_level.store(volume.is_some(), Relaxed);
+        let muted = level.and_then(InputLevel::muted);
+        if let Some(muted) = muted {
+            self.show_mute(muted);
+        }
+        self.has_mute.store(muted.is_some(), Relaxed);
     }
 }
 
@@ -53,6 +85,11 @@ pub struct Readings {
     pub available: bool,
     /// The source has a sound card, but audio could not start or has stopped.
     pub unavailable: bool,
+    /// The paired input's own recording level, where the platform controls
+    /// it.
+    pub level: Option<f32>,
+    /// The paired input's own mute, where the platform controls it.
+    pub input_muted: Option<bool>,
     pub figures: Option<Figures>,
 }
 
@@ -70,10 +107,22 @@ enum Message {
     Select(Option<(Source, Arc<Session>, Sender<Message>)>),
     /// A stream of the selected source failed.
     Failed,
+    /// A recording level for the paired input.
+    Level(f32),
+    /// A mute state for the paired input.
+    Mute(bool),
+}
+
+/// The playback volume and mute. Where the paired input has a recording
+/// level or mute of its own, that replaces the matching one here.
+#[derive(Default)]
+struct Gain {
+    volume: AtomicU32,
+    muted: AtomicBool,
 }
 
 pub struct Audio {
-    gain: Arc<AtomicU32>,
+    gain: Arc<Gain>,
     current: Request,
     requests: Sender<Message>,
 }
@@ -82,7 +131,7 @@ impl Audio {
     pub fn new(volume: f32, muted: bool) -> io::Result<Self> {
         let (requests, receiver) = mpsc::channel();
         let audio = Self {
-            gain: Arc::new(AtomicU32::new(0)),
+            gain: Arc::new(Gain::default()),
             current: None,
             requests,
         };
@@ -95,12 +144,27 @@ impl Audio {
     }
 
     pub fn set_gain(&self, volume: f32, muted: bool) {
-        let gain = if muted || !volume.is_finite() {
-            0.0
-        } else {
-            volume.clamp(0.0, 1.0)
-        };
-        self.gain.store(gain.to_bits(), Relaxed);
+        self.gain.volume.store(unit(volume).to_bits(), Relaxed);
+        self.gain.muted.store(muted, Relaxed);
+    }
+
+    /// Sets the paired input's own recording level, where `readings`
+    /// reports one.
+    pub fn set_level(&self, volume: f32) {
+        let volume = unit(volume);
+        if let Some((_, session)) = &self.current {
+            session.show_level(volume);
+        }
+        let _ = self.requests.send(Message::Level(volume));
+    }
+
+    /// Mutes or unmutes the paired input itself, where `readings` reports
+    /// its mute.
+    pub fn set_input_muted(&self, muted: bool) {
+        if let Some((_, session)) = &self.current {
+            session.show_mute(muted);
+        }
+        let _ = self.requests.send(Message::Mute(muted));
     }
 
     pub fn readings(&self) -> Readings {
@@ -112,6 +176,14 @@ impl Audio {
             sound_card: session.sound_card.load(Relaxed),
             available: session.available.load(Relaxed),
             unavailable: session.unavailable.load(Relaxed),
+            level: session
+                .has_level
+                .load(Relaxed)
+                .then(|| f32::from_bits(session.level.load(Relaxed))),
+            input_muted: session
+                .has_mute
+                .load(Relaxed)
+                .then(|| session.input_muted.load(Relaxed)),
             figures: (stream_id != 0 && !session.stopped()).then(|| Figures {
                 stream_id,
                 depth_ms: f32::from_bits(session.depth_ms.load(Relaxed)),
@@ -151,10 +223,64 @@ impl Drop for Audio {
     }
 }
 
-fn run(requests: Receiver<Message>, gain: Arc<AtomicU32>) {
-    let mut current = None;
+/// Scales per-channel levels so the loudest becomes `target`, keeping the
+/// balance between channels, as system sound settings do. Channels all at
+/// zero take `target` each.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn rescale(levels: &[f32], target: f32) -> Vec<f32> {
+    let loudest = levels.iter().copied().fold(0.0, f32::max);
+    levels
+        .iter()
+        .map(|&level| {
+            if loudest > 0.0 {
+                level * target / loudest
+            } else {
+                target
+            }
+        })
+        .collect()
+}
+
+/// The balance between an input's channels at its last level above zero,
+/// so turning the level down to zero and back up restores it.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[derive(Default)]
+pub(crate) struct Balance(std::cell::RefCell<Vec<f32>>);
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+impl Balance {
+    /// Scales `levels` so the loudest becomes `target`, using the last
+    /// balance above zero when every level is zero.
+    pub(crate) fn scale(&self, levels: &[f32], target: f32) -> Vec<f32> {
+        let mut balance = self.0.borrow_mut();
+        if levels.iter().any(|&level| level > 0.0) {
+            balance.clear();
+            balance.extend_from_slice(levels);
+        } else if balance.len() == levels.len() {
+            return rescale(&balance, target);
+        }
+        rescale(levels, target)
+    }
+}
+
+/// Clamps a volume to the unit range.
+fn unit(volume: f32) -> f32 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
+    let mut current: Option<(Source, Arc<Session>, Sender<Message>)> = None;
     // The open streams, and when they opened until they first play.
     let mut playing: Option<((Stream, Stream), Option<Instant>)> = None;
+    // The paired input's own recording level and mute, polled so the
+    // controls follow changes made outside Softsink. A read soon after an
+    // edit can predate the edit, so polls wait a moment after one.
+    let mut level: Option<InputLevel> = None;
+    let mut edited = Instant::now();
     let mut stream_id = 0;
     // Set once a failure is printed, and cleared when audio plays or the
     // source changes, so each outage prints one line.
@@ -164,13 +290,37 @@ fn run(requests: Receiver<Message>, gain: Arc<AtomicU32>) {
         let message = match &playing {
             Some((_, Some(_))) => requests.recv_timeout(Duration::from_millis(50)),
             None if current.is_some() => requests.recv_timeout(Duration::from_secs(1)),
+            _ if level.is_some() => requests.recv_timeout(Duration::from_millis(500)),
             _ => requests.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
+        if matches!(message, Err(RecvTimeoutError::Timeout))
+            && edited.elapsed() >= Duration::from_secs(1)
+            && let (Some(level), Some((_, session, _))) = (&level, &current)
+        {
+            session.show(Some(level));
+        }
         match message {
             Ok(Message::Select(selected)) => {
                 playing = None;
+                level = None;
                 current = selected;
                 reported.store(false, Relaxed);
+            }
+            Ok(Message::Level(volume)) => {
+                if let (Some(level), Some((_, session, _))) = (&level, &current) {
+                    level.set_volume(volume);
+                    session.show_level(volume);
+                    edited = Instant::now();
+                }
+                continue;
+            }
+            Ok(Message::Mute(muted)) => {
+                if let (Some(level), Some((_, session, _))) = (&level, &current) {
+                    level.set_muted(muted);
+                    session.show_mute(muted);
+                    edited = Instant::now();
+                }
+                continue;
             }
             // Both streams can report one outage. The second report must not
             // cut short the wait before the next attempt.
@@ -214,8 +364,12 @@ fn run(requests: Receiver<Message>, gain: Arc<AtomicU32>) {
         session.failed.store(false, Relaxed);
         session.underruns.store(0, Relaxed);
         stream_id += 1;
-        let result =
-            pair().and_then(|input| open(input, session, &gain, &reported, wake, stream_id));
+        let result = pair().and_then(|(device, host, input_level)| {
+            // A reopened input can lose the controls it had.
+            session.show(input_level.as_ref());
+            level = input_level;
+            open((device, host), session, &gain, &reported, wake, stream_id)
+        });
         match result {
             Ok(Some(streams)) => playing = Some((streams, Some(Instant::now()))),
             Ok(None) => session.unavailable.store(true, Relaxed),
@@ -267,7 +421,7 @@ fn stream_error(
 fn open(
     (input, host): (Device, Host),
     session: &Arc<Session>,
-    gain: &Arc<AtomicU32>,
+    gain: &Arc<Gain>,
     reported: &Arc<AtomicBool>,
     wake: &Sender<Message>,
     stream_id: usize,
@@ -319,8 +473,17 @@ fn open(
         None,
     )?;
 
-    let gain_bits = Arc::clone(gain);
-    let mut previous_gain = f32::from_bits(gain_bits.load(Relaxed));
+    let gain = Arc::clone(gain);
+    let current_gain = move |session: &Session| {
+        if gain.muted.load(Relaxed) && !session.has_mute.load(Relaxed) {
+            0.0
+        } else if session.has_level.load(Relaxed) {
+            1.0
+        } else {
+            f32::from_bits(gain.volume.load(Relaxed))
+        }
+    };
+    let mut previous_gain = current_gain(session);
     let mut priming = true;
     let output_session = Arc::clone(session);
     let playback = output.build_output_stream(
@@ -347,7 +510,7 @@ fn open(
                 resampler.reset();
             }
 
-            let gain = f32::from_bits(gain_bits.load(Relaxed));
+            let gain = current_gain(&output_session);
             let mut played = false;
             if !priming || fill >= desired {
                 priming = false;
@@ -420,6 +583,21 @@ fn ratio_adjustment(fill: usize, target: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_balance_survives_a_level_of_zero() {
+        let balance = Balance::default();
+        assert_eq!(balance.scale(&[0.5, 0.25], 0.0), vec![0.0, 0.0]);
+        assert_eq!(balance.scale(&[0.0, 0.0], 1.0), vec![1.0, 0.5]);
+        assert_eq!(balance.scale(&[0.0], 0.4), vec![0.4]);
+    }
+
+    #[test]
+    fn rescaling_keeps_the_balance_between_channels() {
+        assert_eq!(rescale(&[0.5, 0.25], 1.0), vec![1.0, 0.5]);
+        assert_eq!(rescale(&[0.0, 0.0], 0.4), vec![0.4, 0.4]);
+        assert!(rescale(&[], 0.4).is_empty());
+    }
 
     #[test]
     fn ratio_correction_returns_fill_to_target() {

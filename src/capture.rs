@@ -84,7 +84,6 @@ pub enum Event {
     Lifecycle(i32),
     Frame,
     Status(Status),
-    Stopped,
     ModeFailed(String, Mode),
     Encoded(Vec<u8>),
 }
@@ -192,9 +191,6 @@ pub fn run(
             }
             let was_running = status.mode.take().is_some();
             if was_running {
-                if proxy.send_event(Event::Stopped).is_err() {
-                    return;
-                }
                 let mut inbox = inbox.lock().unwrap();
                 if let Some(frame) = inbox.latest.take() {
                     inbox.spare = frame.bytes;

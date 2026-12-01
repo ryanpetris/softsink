@@ -88,7 +88,6 @@ impl App {
             self.ui.capture_active(active);
             if !active {
                 self.audio.select(None);
-                self.ui.stopped();
                 self.modifier_keys = Default::default();
                 self.modifiers = ModifiersState::empty();
             }
@@ -114,17 +113,32 @@ impl ApplicationHandler<Event> for App {
             {
                 attributes = attributes.with_inner_size(LogicalSize::new(width, height));
             }
-            let window = Arc::new(
-                event_loop.create_window(platform::window_attributes(event_loop, attributes))?,
-            );
+            let attributes = platform::window_attributes(event_loop, attributes);
+            let hidden = !attributes.visible;
+            let window = Arc::new(event_loop.create_window(attributes)?);
             let renderer = pollster::block_on(Renderer::new(window.clone()))?;
             ui::theme(renderer.egui_ctx());
             ui.resize(&window, window.inner_size());
             window.request_redraw();
-            Ok(renderer)
+            Ok((renderer, hidden))
         })();
         match result {
-            Ok(renderer) => {
+            Ok((mut renderer, hidden)) => {
+                // A window that starts hidden appears once it has a frame,
+                // rather than showing what the system paints first. That
+                // frame leaves video to a pass that knows the source and its
+                // orientation, and a surface that needs reconfiguring gets
+                // another try before the window shows regardless.
+                if hidden {
+                    let empty = Mutex::new(Inbox::default());
+                    for _ in 0..3 {
+                        self.redraw_at = renderer.draw(&empty, &mut self.ui, &self.audio);
+                        if renderer.presented {
+                            break;
+                        }
+                    }
+                    renderer.window.set_visible(true);
+                }
                 self.renderer = Some(renderer);
                 #[cfg(target_os = "android")]
                 self.capture_active(platform::foreground());
@@ -164,7 +178,6 @@ impl ApplicationHandler<Event> for App {
                     renderer.window.request_redraw();
                 }
             }
-            Event::Stopped => ui.stopped(),
             Event::ModeFailed(source, mode) => ui.forget_mode(&source, mode),
             Event::Encoded(png) => {
                 if let Some(clipboard) = &mut self.clipboard

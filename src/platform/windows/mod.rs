@@ -87,6 +87,8 @@ pub fn window_attributes(_: &ActiveEventLoop, attributes: WindowAttributes) -> W
     attributes
         .with_decorations(false)
         .with_undecorated_shadow(true)
+        // The window shows once the renderer draws its first frame.
+        .with_visible(false)
         // The renderer rounds the corners on its first framed frame.
         .with_corner_preference(CornerPreference::DoNotRound)
         .with_window_icon(icon.clone())
