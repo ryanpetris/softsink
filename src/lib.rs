@@ -391,7 +391,11 @@ fn zoom_modifiers(modifiers: ModifiersState, shortcut: ModifiersState) -> bool {
 pub fn run(event_loop: EventLoop<Event>) -> Result<(), Box<dyn Error>> {
     let path = platform::settings_path();
     let settings = Settings::load(path.as_deref());
-    let audio = audio::Audio::new(settings.volume, settings.muted)?;
+    let audio = audio::Audio::new(
+        settings.volume,
+        settings.muted,
+        settings.force_software_volume,
+    )?;
     let inbox = Arc::new(Mutex::new(Inbox::default()));
     let proxy = event_loop.create_proxy();
     let (commands, receiver) = mpsc::channel();

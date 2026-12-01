@@ -30,7 +30,7 @@
 ## Why Softsink
 
 - **Low-latency video**: Captures MJPEG, YUYV, and NV12 from UVC capture cards and presents with minimal buffering using mailbox presentation (Vulkan on Linux and Android; Vulkan or DirectX 12 on Windows) and Metal immediate presentation on macOS.
-- **Automatic audio passthrough**: Pairs the capture card's USB audio input automatically and routes it to your default output (PipeWire on Linux, WASAPI on Windows, Core Audio on macOS, and AAudio on Android), using a ~10 ms adaptive resampling buffer to absorb clock drift.
+- **Automatic audio passthrough**: Pairs the capture card's audio input automatically (directly over USB on Android) and plays it to your default output (PipeWire on Linux, WASAPI on Windows, Core Audio on macOS, and AAudio on Android), using a ~10 ms adaptive resampling buffer to absorb clock drift.
 - **Out-of-the-way controls**: Uses a compact header bar on desktop (with **Framed** and **Immersive** layouts on Linux and Windows) and auto-hiding floating controls in `F11` fullscreen and on Android.
 - **Flexible scaling**: Choose **Fit**, **Fill**, **Stretch**, **Integer**, or **1:1** pixel scaling. Zoom in **Fit**, **Fill**, or **Integer**, and pan whenever **Fit**, **Fill**, **Integer**, or **1:1** crops the picture.
 - **Orientation controls**: Rotate or mirror the video, and Softsink saves the orientation per capture device.

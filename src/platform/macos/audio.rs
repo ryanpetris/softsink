@@ -20,8 +20,11 @@ use objc2_io_kit::{
 };
 
 use super::authorize;
-use crate::audio::Balance;
+use crate::audio::{Balance, ControlKind};
 use crate::capture::Source;
+
+/// The kind of control `InputLevel` provides.
+pub const EXTERNAL_CONTROL: ControlKind = ControlKind::System;
 
 type InputResult = Result<(Device, Host, Option<InputLevel>), Box<dyn Error>>;
 

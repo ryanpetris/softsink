@@ -1,5 +1,7 @@
 use crate::uvc::{Endpoint, MAX_ISO_PACKETS, QueueSize, configuration};
 use std::collections::VecDeque;
+use std::io::{self, ErrorKind};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Version {
@@ -23,6 +25,10 @@ impl RateRange {
         }
     }
 
+    pub fn contains(self, rate: u32) -> bool {
+        (self.min..=self.max).contains(&rate) && (rate - self.min).is_multiple_of(self.step.max(1))
+    }
+
     fn nearest(self, target: u32, limit: u32) -> Option<u32> {
         let max = self.max.min(limit);
         if self.min == 0 || self.min > max {
@@ -34,6 +40,21 @@ impl RateRange {
         let last = (max - self.min) / step;
         Some(self.min + step * nearest.min(u64::from(last)) as u32)
     }
+
+    fn without(self, rate: u32) -> [Option<Self>; 2] {
+        if !self.contains(rate) {
+            return [Some(self), None];
+        }
+        [
+            (self.min < rate).then(|| Self {
+                max: rate - 1,
+                ..self
+            }),
+            rate.checked_add(self.step.max(1))
+                .filter(|&min| min <= self.max)
+                .map(|min| Self { min, ..self }),
+        ]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +65,15 @@ pub struct Rate {
 
 fn rate_preference(rate: u32) -> (bool, bool, u32) {
     (rate != 48_000, rate != 44_100, rate.abs_diff(48_000))
+}
+
+fn clock_targets((numerator, denominator): (u32, u32)) -> impl Iterator<Item = u64> {
+    let num = u64::from(numerator);
+    [48_000u64, 44_100].into_iter().flat_map(move |preferred| {
+        let source = preferred * u64::from(denominator);
+        // Consider both sides of the preferred rate in the clock domain.
+        [source / num, source.div_ceil(num)]
+    })
 }
 
 pub struct Format {
@@ -72,31 +102,85 @@ impl Format {
         (frames * 1_000_000 / self.interval_us(microframes)) as u32
     }
 
-    pub fn rate(
+    pub fn capture_rate(
         &self,
-        ranges: &[RateRange],
+        rate: u32,
         microframes: bool,
-        (numerator, denominator): (u32, u32),
-    ) -> Option<Rate> {
-        let (num, den) = (u64::from(numerator), u64::from(denominator));
+        ratio: (u32, u32),
+        read_only: bool,
+    ) -> io::Result<u32> {
+        clock_rate(rate, ratio)
+            .filter(|&rate| rate <= self.max_rate(microframes))
+            .ok_or_else(|| {
+                let kind = if read_only {
+                    ErrorKind::WouldBlock
+                } else {
+                    ErrorKind::Unsupported
+                };
+                io::Error::new(kind, "USB audio rate exceeds the endpoint capacity")
+            })
+    }
+
+    fn clock_limit(&self, microframes: bool, (numerator, denominator): (u32, u32)) -> u32 {
         let max = u64::from(self.max_rate(microframes));
-        let limit = ((max * den + (den - 1) / 2) / num).min(u64::from(u32::MAX)) as u32;
-        [48_000, 44_100]
-            .into_iter()
-            .flat_map(|preferred| {
-                let source = u64::from(preferred as u32) * den;
-                // Consider both sides of the preferred rate in the clock domain.
-                [source / num, source.div_ceil(num)]
-                    .into_iter()
-                    .flat_map(move |goal| {
-                        ranges.iter().filter_map(move |range| {
-                            let clock = range.nearest(goal.min(u64::from(limit)) as u32, limit)?;
-                            let capture = clock_rate(clock, (numerator, denominator))?;
-                            Some(Rate { capture, clock })
-                        })
-                    })
+        (max * u64::from(denominator) / u64::from(numerator)).min(u64::from(u32::MAX)) as u32
+    }
+
+    pub fn rate(&self, ranges: &[RateRange], microframes: bool, ratio: (u32, u32)) -> Option<Rate> {
+        let limit = self.clock_limit(microframes, ratio);
+        clock_targets(ratio)
+            .flat_map(|goal| {
+                ranges.iter().filter_map(move |range| {
+                    let clock = range.nearest(goal.min(u64::from(limit)) as u32, limit)?;
+                    let capture = clock_rate(clock, ratio)?;
+                    Some(Rate { capture, clock })
+                })
             })
             .min_by_key(|rate| rate_preference(rate.capture))
+    }
+
+    pub fn fallback_rates(
+        &self,
+        ranges: &[RateRange],
+        selected: Rate,
+        microframes: bool,
+        ratio: (u32, u32),
+    ) -> impl Iterator<Item = Rate> + '_ {
+        let limit = self.clock_limit(microframes, ratio);
+        let mut remaining = Vec::new();
+        for &range in ranges {
+            if range.step <= 1 && range.min < range.max {
+                // A continuous range has no discrete list to try. Use its
+                // bounds and the rates nearest the preferred frequencies.
+                remaining.extend(
+                    clock_targets(ratio)
+                        .chain([u64::from(range.min), u64::from(range.max)])
+                        .filter_map(|goal| range.nearest(goal.min(u64::from(limit)) as u32, limit))
+                        .filter(|&rate| rate != selected.clock)
+                        .map(RateRange::fixed),
+                );
+            } else {
+                remaining.extend(range.without(selected.clock).into_iter().flatten());
+            }
+        }
+        std::iter::from_fn(move || {
+            let rate = self.rate(&remaining, microframes, ratio)?;
+            remaining = remaining
+                .drain(..)
+                .flat_map(|range| range.without(rate.clock).into_iter().flatten())
+                .collect();
+            Some(rate)
+        })
+    }
+
+    pub fn preference(&self, rate: Rate) -> ((bool, bool, u32), bool, bool, usize, u8) {
+        (
+            rate_preference(rate.capture),
+            self.channels != 2,
+            self.bits != 16,
+            self.endpoint.capacity,
+            self.endpoint.alt,
+        )
     }
 
     pub fn queue_size(&self, microframes: bool) -> QueueSize {
@@ -130,30 +214,122 @@ pub fn clock_rate(rate: u32, (numerator, denominator): (u32, u32)) -> Option<u32
     u32::try_from(rate).ok().filter(|&rate| rate != 0)
 }
 
-pub fn choose_format(
-    formats: &[Format],
-    mut rate: impl FnMut(&Format) -> Option<Rate>,
-) -> Option<(usize, Rate)> {
-    formats
-        .iter()
-        .enumerate()
-        .filter_map(|(index, format)| Some((index, rate(format)?)))
-        .min_by_key(|&(index, rate)| {
-            let format = &formats[index];
-            (
-                rate_preference(rate.capture),
-                format.channels != 2,
-                format.bits != 16,
-                format.endpoint.capacity,
-                format.endpoint.alt,
-            )
-        })
+pub fn nonzero_rate(rate: u32) -> io::Result<u32> {
+    if rate == 0 {
+        return Err(io::Error::new(
+            ErrorKind::WouldBlock,
+            "USB audio clock is not ready",
+        ));
+    }
+    Ok(rate)
 }
 
-pub struct Stream<'a> {
-    pub interface: u8,
+pub fn validate_rate(rate: u32, ranges: &[RateRange], read_only: bool) -> io::Result<u32> {
+    let rate = nonzero_rate(rate)?;
+    if ranges.iter().any(|range| range.contains(rate)) {
+        return Ok(rate);
+    }
+    if read_only {
+        Err(io::Error::new(
+            ErrorKind::WouldBlock,
+            "USB audio clock rate changed",
+        ))
+    } else {
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "USB audio rate is outside the supported range",
+        ))
+    }
+}
+
+pub fn negotiate_rate(
+    rates: impl Iterator<Item = u32>,
+    mut set: impl FnMut(u32) -> io::Result<()>,
+    mut read: impl FnMut() -> io::Result<Option<u32>>,
+) -> io::Result<u32> {
+    let mut failure = io::Error::new(ErrorKind::Unsupported, "No supported USB audio rate");
+    for rate in rates {
+        match set(rate).and_then(|()| read().map(|actual| actual.unwrap_or(rate))) {
+            Ok(actual) => return Ok(actual),
+            Err(error) if error.kind() == ErrorKind::Unsupported => failure = error,
+            Err(error) => return Err(error),
+        }
+    }
+    read()?.ok_or(failure)
+}
+
+pub struct CaptureHealth {
+    rate: Option<u32>,
+    window: Option<(Instant, Duration, usize)>,
+    failing_since: Option<Instant>,
+}
+
+impl CaptureHealth {
+    pub fn new(rate: Option<u32>) -> Self {
+        Self {
+            rate,
+            window: None,
+            failing_since: None,
+        }
+    }
+
+    pub fn observe(
+        &mut self,
+        now: Instant,
+        has_success: bool,
+        has_error: bool,
+        frames: usize,
+    ) -> io::Result<()> {
+        if has_success {
+            self.failing_since = None;
+        } else if now.duration_since(*self.failing_since.get_or_insert(now))
+            >= Duration::from_secs(1)
+        {
+            return Err(io::Error::other("USB audio packets keep failing"));
+        }
+        let Some(rate) = self.rate else {
+            return Ok(());
+        };
+        let usable = frames != 0 && !has_error;
+        let Some((last, elapsed, total)) = &mut self.window else {
+            if usable {
+                self.window = Some((now, Duration::ZERO, 0));
+            }
+            return Ok(());
+        };
+        // Each completion accounts for the interval since the previous one.
+        let interval = now.duration_since(std::mem::replace(last, now));
+        if !usable {
+            return Ok(());
+        }
+        *total += frames;
+        *elapsed += interval;
+        if *elapsed >= Duration::from_secs(3) {
+            let expected = f64::from(rate) * elapsed.as_secs_f64();
+            let drift = (*total as f64 / expected - 1.0).abs();
+            // Allow for completion batching as well as ordinary clock drift.
+            if drift > 4.0 * crate::audio::MAX_DRIFT {
+                return Err(io::Error::other("USB audio sample rate changed"));
+            }
+            self.window = Some((now, Duration::ZERO, 0));
+        }
+        Ok(())
+    }
+}
+
+pub struct Function<'a> {
     pub control: Control<'a>,
     pub formats: Vec<Format>,
+}
+
+pub fn audio_interfaces(bytes: &[u8], active_config: u8) -> Vec<(u8, bool)> {
+    let mut interfaces: Vec<_> = configuration(bytes, active_config)
+        .filter(|desc| desc.len() >= 9 && desc[1] == 4 && desc[5] == 1 && matches!(desc[6], 1..=3))
+        .map(|desc| (desc[2], desc[6] == 1))
+        .collect();
+    interfaces.sort_unstable_by_key(|&(id, control)| (id, !control));
+    interfaces.dedup_by_key(|(id, _)| *id);
+    interfaces
 }
 
 pub struct Control<'a> {
@@ -275,7 +451,7 @@ struct Interface<'a> {
     descriptors: Vec<&'a [u8]>,
 }
 
-pub fn parse(bytes: &[u8], active_config: u8) -> Option<Stream<'_>> {
+pub fn parse(bytes: &[u8], active_config: u8, microframes: bool) -> Vec<Function<'_>> {
     let mut interfaces: Vec<Interface<'_>> = Vec::new();
     let mut associations = Vec::new();
     for desc in configuration(bytes, active_config) {
@@ -306,41 +482,16 @@ pub fn parse(bytes: &[u8], active_config: u8) -> Option<Stream<'_>> {
             u8::checked_sub(interface, first).is_some_and(|offset| offset < count)
         })
     };
-    let mut first = None;
-    for (index, interface) in interfaces
-        .iter()
-        .enumerate()
-        .filter(|(_, i)| i.subclass == 2)
-    {
-        if first
-            .as_ref()
-            .is_some_and(|stream: &Stream<'_>| stream.interface != interface.number)
-        {
-            continue;
-        }
-        let Some(version) = interface.version else {
-            continue;
-        };
-        let Some(format) = parse_format(interface, version) else {
-            continue;
-        };
-        if let Some(stream) = &mut first {
-            if stream.control.version == version
-                && stream.control.terminal(format.terminal).is_some()
-            {
-                stream.formats.push(format);
-            }
-            continue;
-        }
+    let control_for = |index: usize, number, version| {
         let matching_control =
             |ac: &&Interface<'_>| ac.subclass == 1 && ac.version == Some(version);
-        let ac = match version {
+        match version {
             Version::One => interfaces.iter().filter(matching_control).find(|ac| {
                 class_descriptor(ac, 1)
                     .and_then(|header| pins(header, 7))
-                    .is_some_and(|streams| streams.contains(&interface.number))
+                    .is_some_and(|streams| streams.contains(&number))
             }),
-            Version::Two => match association(interface.number) {
+            Version::Two => match association(number) {
                 Some(group) => interfaces
                     .iter()
                     .filter(matching_control)
@@ -351,8 +502,36 @@ pub fn parse(bytes: &[u8], active_config: u8) -> Option<Stream<'_>> {
                     .filter(matching_control)
                     .find(|ac| association(ac.number).is_none()),
             },
+        }
+    };
+    let mut functions: Vec<Function<'_>> = Vec::new();
+    for (index, interface) in interfaces
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.subclass == 2)
+    {
+        let Some(version) = interface.version else {
+            continue;
         };
-        let Some(ac) = ac else { continue };
+        let Some(format) = parse_format(interface, version, microframes) else {
+            continue;
+        };
+        let Some(ac) = control_for(index, interface.number, version)
+            .filter(|ac| ac.number != interface.number)
+        else {
+            continue;
+        };
+        if let Some(function) = functions
+            .iter_mut()
+            .find(|function| function.control.interface == ac.number)
+        {
+            if function.control.version == version
+                && function.control.terminal(format.terminal).is_some()
+            {
+                function.formats.push(format);
+            }
+            continue;
+        }
         let control = Control {
             interface: ac.number,
             version,
@@ -364,14 +543,13 @@ pub fn parse(bytes: &[u8], active_config: u8) -> Option<Stream<'_>> {
                 .collect(),
         };
         if control.terminal(format.terminal).is_some() {
-            first = Some(Stream {
-                interface: interface.number,
+            functions.push(Function {
                 control,
                 formats: vec![format],
             });
         }
     }
-    first
+    functions
 }
 
 fn class_descriptor<'a>(interface: &Interface<'a>, subtype: u8) -> Option<&'a [u8]> {
@@ -382,7 +560,7 @@ fn class_descriptor<'a>(interface: &Interface<'a>, subtype: u8) -> Option<&'a [u
         .find(|desc| desc[1] == 0x24 && desc.get(2) == Some(&subtype))
 }
 
-fn parse_format(interface: &Interface<'_>, version: Version) -> Option<Format> {
+fn parse_format(interface: &Interface<'_>, version: Version, microframes: bool) -> Option<Format> {
     let general = class_descriptor(interface, 1)?;
     let format = class_descriptor(interface, 2)?;
     if format.get(3) != Some(&1) {
@@ -407,7 +585,8 @@ fn parse_format(interface: &Interface<'_>, version: Version) -> Option<Format> {
             && desc[2] & 0xf0 == 0x80
             && desc[2] & 0x0f != 0
             && matches!(desc[3] & 0x33, 1 | 0x21)
-            && (1..=16).contains(&desc[6])
+            && desc[6] <= 16
+            && (!microframes || desc[6] != 0)
     })?;
     let packet = u16::from_le_bytes([endpoint[4], endpoint[5]]);
     let transactions = (packet >> 11) & 3;
@@ -461,7 +640,7 @@ fn parse_format(interface: &Interface<'_>, version: Version) -> Option<Format> {
             bulk: false,
             capacity: usize::from(capacity),
         },
-        interval: endpoint[6],
+        interval: endpoint[6].max(1),
         channels,
         sample_bytes,
         bits,
@@ -553,11 +732,14 @@ mod tests {
             &[9, 5, 0x82, 5, 64, 2, 4, 0, 0],
             &[9, 2, 9, 0, 0, 3, 0, 128, 50],
         ]);
-        assert!(parse(&descriptors, 1).is_none());
-        let stream = parse(&descriptors, 2).unwrap();
-        assert_eq!(stream.interface, 5);
+        assert!(parse(&descriptors, 1, true).is_empty());
+        let streams = parse(&descriptors, 2, true);
+        let [stream] = streams.as_slice() else {
+            panic!("expected one audio function")
+        };
         assert_eq!(stream.control.interface, 3);
         assert_eq!(stream.control.version, Version::One);
+        assert_eq!(audio_interfaces(&descriptors, 2), [(3, true), (5, false)]);
         assert_eq!(
             stream.control.features(3),
             [Feature {
@@ -569,6 +751,7 @@ mod tests {
             panic!("expected two formats")
         };
         assert_eq!(first.endpoint.address, 0x82);
+        assert_eq!(first.endpoint.interface, 5);
         assert_eq!(first.endpoint.capacity, 1024);
         assert_eq!(
             (
@@ -598,8 +781,44 @@ mod tests {
     }
 
     #[test]
+    fn keeps_both_capture_interfaces() {
+        let descriptors = bytes(&[
+            &[9, 2, 0, 0, 5, 1, 0, 128, 50],
+            &[9, 4, 0, 0, 0, 1, 1, 0, 0],
+            &[12, 0x24, 1, 0, 1, 0, 0, 4, 1, 2, 3, 4],
+            &[9, 0x24, 3, 5, 1, 1, 0, 1, 0],
+            &[9, 4, 1, 1, 1, 1, 2, 0, 0],
+            &[7, 0x24, 1, 5, 0, 1, 0],
+            &[11, 0x24, 2, 1, 2, 2, 16, 1, 0x44, 0xac, 0],
+            &[7, 5, 0x81, 1, 200, 0, 1],
+            &[9, 4, 2, 1, 1, 1, 2, 0, 0],
+            &[7, 0x24, 1, 5, 0, 1, 0],
+            &[11, 0x24, 2, 1, 2, 2, 16, 1, 0x80, 0xbb, 0],
+            &[7, 5, 0x82, 1, 200, 0, 0],
+            &[9, 4, 3, 0, 0, 1, 2, 0, 0],
+            &[9, 4, 4, 0, 0, 1, 3, 0, 0],
+        ]);
+        let functions = parse(&descriptors, 1, false);
+        let [function] = functions.as_slice() else {
+            panic!("expected one audio function")
+        };
+        let mut formats: Vec<_> = function.formats.iter().collect();
+        formats.sort_by_key(|format| {
+            format.preference(format.rate(&format.rates, false, (1, 1)).unwrap())
+        });
+        assert_eq!(formats.len(), 2);
+        assert_eq!(
+            (formats[0].endpoint.interface, formats[1].endpoint.interface),
+            (2, 1)
+        );
+        assert_eq!(formats[0].interval, 1);
+        assert_eq!(formats[0].max_rate(false), 50_000);
+        assert_eq!(parse(&descriptors, 1, true)[0].formats.len(), 1);
+    }
+
+    #[test]
     fn uac2_binds_the_stream_to_its_function_and_clock() {
-        let iad = [8, 11, 4, 2, 1, 0, 0x20, 0];
+        let iad = [8, 11, 4, 5, 1, 0, 0x20, 0];
         let mut descriptors = bytes(&[
             &[9, 2, 0, 0, 3, 1, 0, 128, 50],
             &[9, 4, 2, 0, 0, 1, 1, 0x20, 0],
@@ -616,14 +835,26 @@ mod tests {
             &[6, 0x24, 2, 1, 4, 24],
             &[7, 5, 0x83, 0x25, 0, 4, 1],
             &[6, 0x30, 0, 0, 0, 4],
+            &[9, 4, 5, 2, 0, 1, 2, 0x20, 0],
+            &[9, 4, 6, 0, 0, 1, 2, 0x20, 0],
+            &[9, 4, 7, 0, 0, 1, 3, 0, 0],
+            &[9, 4, 8, 0, 0, 14, 2, 0, 0],
+            &[9, 2, 0, 0, 1, 2, 0, 128, 50],
+            &[9, 4, 9, 0, 0, 1, 1, 0x20, 0],
         ]);
         for with_iad in [true, false] {
             if !with_iad {
                 descriptors.drain(30..30 + iad.len());
             }
-            let stream = parse(&descriptors, 1).unwrap();
-            assert_eq!(stream.interface, 5);
+            let streams = parse(&descriptors, 1, true);
+            let [stream] = streams.as_slice() else {
+                panic!("expected one audio function")
+            };
             assert_eq!(stream.control.interface, 4);
+            assert_eq!(
+                audio_interfaces(&descriptors, 1),
+                [(2, true), (4, true), (5, false), (6, false), (7, false)]
+            );
             assert_eq!(stream.control.version, Version::Two);
             assert_eq!(stream.control.terminal_clock(3), Some(12));
             assert_eq!(stream.control.clock(12), Some(Clock::Multiplier(11)));
@@ -634,6 +865,7 @@ mod tests {
             );
             assert!(stream.control.features(3).is_empty());
             let format = &stream.formats[0];
+            assert_eq!(format.endpoint.interface, 5);
             assert_eq!(
                 (format.channels, format.sample_bytes, format.bits),
                 (2, 4, 24)
@@ -674,7 +906,13 @@ mod tests {
             format(2, 16, 2, 180, 48_000),
         ];
         let select = |formats: &[Format]| {
-            choose_format(formats, |format| format.rate(&format.rates, false, (1, 1)))
+            formats
+                .iter()
+                .enumerate()
+                .filter_map(|(index, format)| {
+                    Some((index, format.rate(&format.rates, false, (1, 1))?))
+                })
+                .min_by_key(|&(index, rate)| formats[index].preference(rate))
         };
         assert_eq!(
             select(&formats).unwrap(),
@@ -710,6 +948,169 @@ mod tests {
         );
         assert_eq!(formats[5].max_rate(false), 50_000);
         assert_eq!(clock_rate(24_000, (2, 1)), Some(48_000));
+    }
+
+    #[test]
+    fn floors_the_clock_domain_capacity() {
+        let format = format(2, 16, 2, 200, 0);
+        assert_eq!(clock_rate(83_334, (3, 5)), Some(50_000));
+        assert_eq!(
+            format.rate(&[RateRange::fixed(83_334)], false, (3, 5)),
+            None
+        );
+        assert!(
+            format
+                .rate(&[RateRange::fixed(83_333)], false, (3, 5))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn rate_ranges_reject_values_between_steps() {
+        let range = RateRange {
+            min: 32_000,
+            max: 48_000,
+            step: 8_000,
+        };
+        assert!(range.contains(48_000));
+        assert!(!range.contains(31_999));
+        assert!(!range.contains(44_100));
+    }
+
+    #[test]
+    fn tries_other_rates_in_preference_order_after_a_rejected_write() {
+        let format = format(2, 16, 2, 200, 48_000);
+        let ranges = [
+            RateRange {
+                min: 42_000,
+                max: 48_000,
+                step: 2_000,
+            },
+            RateRange::fixed(44_100),
+            RateRange::fixed(96_000),
+        ];
+        let selected = format.rate(&ranges, false, (1, 1)).unwrap();
+        let rates = std::iter::once(selected)
+            .chain(format.fallback_rates(&ranges, selected, false, (1, 1)))
+            .map(|rate| rate.clock);
+        let mut attempted = Vec::new();
+        let rate = negotiate_rate(
+            rates,
+            |rate| {
+                attempted.push(rate);
+                if rate == 42_000 {
+                    Ok(())
+                } else {
+                    Err(ErrorKind::Unsupported.into())
+                }
+            },
+            || Ok(Some(42_000)),
+        )
+        .unwrap();
+        assert_eq!(attempted, [48_000, 44_100, 46_000, 44_000, 42_000]);
+        assert_eq!(rate, 42_000);
+    }
+
+    #[test]
+    fn reads_the_current_rate_when_writes_stall() {
+        let ranges = [RateRange::fixed(48_000), RateRange::fixed(44_100)];
+        let negotiate = |current| {
+            negotiate_rate(
+                [48_000, 44_100].into_iter(),
+                |_| Err(ErrorKind::Unsupported.into()),
+                || validate_rate(current, &ranges, false).map(Some),
+            )
+        };
+        assert_eq!(negotiate(44_100).unwrap(), 44_100);
+        assert_eq!(negotiate(0).unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert_eq!(
+            negotiate(32_000).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            validate_rate(32_000, &ranges, true).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn read_only_clock_outside_endpoint_capacity_can_retry() {
+        let format = format(2, 16, 2, 192, 0);
+        assert_eq!(
+            format.capture_rate(48_000, false, (1, 1), true).unwrap(),
+            48_000
+        );
+        for (read_only, expected) in [
+            (true, ErrorKind::WouldBlock),
+            (false, ErrorKind::Unsupported),
+        ] {
+            assert_eq!(
+                format
+                    .capture_rate(96_000, false, (1, 1), read_only)
+                    .unwrap_err()
+                    .kind(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_clock_measures_drift_across_failed_and_empty_packets() {
+        let start = Instant::now();
+        for (opened, arriving, changed) in [
+            (48_000, 47_760, false),
+            (48_000, 44_100, true),
+            (44_100, 48_000, true),
+        ] {
+            let mut health = CaptureHealth::new(Some(opened));
+            for (second, success, error, frames) in [
+                (0, true, false, arriving),
+                (1, true, false, arriving),
+                (2, false, true, 0),
+                (3, true, false, arriving),
+                (4, true, false, 0),
+            ] {
+                health
+                    .observe(start + Duration::from_secs(second), success, error, frames)
+                    .unwrap();
+            }
+            let result = health.observe(start + Duration::from_secs(5), true, false, arriving);
+            assert_eq!(
+                result.err().map(|error| error.kind()),
+                changed.then_some(ErrorKind::Other)
+            );
+        }
+    }
+
+    #[test]
+    fn successful_empty_packets_interrupt_the_error_streak() {
+        let start = Instant::now();
+        let mut health = CaptureHealth::new(Some(48_000));
+        for (millis, success, error, frames) in [
+            (0, true, false, 192),
+            (900, false, true, 0),
+            (1_000, true, false, 0),
+            (4_000, true, false, 0),
+            (4_004, true, false, 192),
+            (4_008, false, true, 0),
+            (5_004, false, true, 0),
+        ] {
+            health
+                .observe(
+                    start + Duration::from_millis(millis),
+                    success,
+                    error,
+                    frames,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            health
+                .observe(start + Duration::from_millis(5_008), false, true, 0)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Other
+        );
     }
 
     #[test]

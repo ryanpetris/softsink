@@ -1,7 +1,7 @@
 use super::{open_usb, usbfs, with_activity};
-use crate::audio::{Balance, CaptureWriter};
+use crate::audio::{Balance, CaptureWriter, ControlKind};
 use crate::capture::Source;
-use crate::uac::{self, Clock, Format, RateRange, Version, VolumeRange};
+use crate::uac::{self, CaptureHealth, Clock, Format, RateRange, Version, VolumeRange};
 use crate::uvc::QueueSize;
 use std::collections::HashMap;
 use std::error::Error;
@@ -10,11 +10,14 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MUTE: u8 = 1;
 const VOLUME: u8 = 2;
 const FREQUENCY: u8 = 1;
+
+/// The kind of control `InputLevel` provides.
+pub const EXTERNAL_CONTROL: ControlKind = ControlKind::Hardware;
 
 type InputResult = Result<(Input, cpal::Host, Option<InputLevel>), Box<dyn Error>>;
 
@@ -32,10 +35,23 @@ pub fn has_sound_card(source: &Source) -> bool {
     .unwrap_or(false)
 }
 
-pub fn paired_input(source: &Source) -> Option<impl FnOnce() -> InputResult> {
-    has_sound_card(source).then_some(move || {
-        let (input, level) = Input::open(source)?;
-        Ok((input, cpal::default_host(), level))
+pub fn paired_input<'a>(
+    source: &'a Source,
+    device: &'a mut Option<Device>,
+) -> Option<impl FnOnce() -> InputResult + 'a> {
+    (device.is_some() || has_sound_card(source)).then_some(move || {
+        let result = match device {
+            Some(device) => device.input(),
+            None => device.insert(Device::open(source)?).input(),
+        };
+        if result.as_ref().is_err_and(|error| {
+            matches!(error.raw_os_error(), Some(libc::ENODEV | libc::ESHUTDOWN))
+        }) {
+            *device = None;
+        }
+        result
+            .map(|(input, level)| (input, cpal::default_host(), level))
+            .map_err(Into::into)
     })
 }
 
@@ -76,7 +92,10 @@ impl Control {
             data,
         )?;
         if len != data.len() {
-            return Err(io::Error::other("Short USB audio control response"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Short USB audio control response",
+            ));
         }
         Ok(())
     }
@@ -103,9 +122,29 @@ impl Control {
             data,
         )?;
         if len != data.len() {
-            return Err(io::Error::other("Short USB audio control write"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Short USB audio control write",
+            ));
         }
         Ok(())
+    }
+
+    fn frequency(self, file: &File) -> io::Result<u32> {
+        match self.version {
+            Version::One => self
+                .get(file, FREQUENCY)
+                .map(|[low, middle, high]| u32::from_le_bytes([low, middle, high, 0])),
+            Version::Two => self.get(file, FREQUENCY).map(u32::from_le_bytes),
+        }
+    }
+
+    fn set_frequency(self, file: &File, rate: u32) -> io::Result<()> {
+        let mut bytes = rate.to_le_bytes();
+        match self.version {
+            Version::One => self.set(file, FREQUENCY, &mut bytes[..3]),
+            Version::Two => self.set(file, FREQUENCY, bytes),
+        }
     }
 
     fn ranges<const N: usize>(self, file: &File, selector: u8) -> io::Result<Vec<[u8; N]>> {
@@ -113,12 +152,18 @@ impl Control {
         self.read(file, 2, selector, &mut count)?;
         let size = usize::from(u16::from_le_bytes(count)) * N;
         if size == 0 || size > 4094 {
-            return Err(io::Error::other("Invalid USB audio control range size"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid USB audio control range size",
+            ));
         }
         let mut data = vec![0; size + 2];
         self.read(file, 2, selector, &mut data)?;
         if data[..2] != count {
-            return Err(io::Error::other("USB audio control range changed"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "USB audio control range changed",
+            ));
         }
         Ok(data[2..].as_chunks::<N>().0.to_vec())
     }
@@ -132,35 +177,45 @@ struct ClockRates {
 }
 
 impl ClockRates {
-    fn read(file: &File, ac: &uac::Control<'_>, terminal: u8) -> Option<Self> {
-        let mut id = ac.terminal_clock(terminal)?;
+    fn read(file: &File, ac: &uac::Control<'_>, terminal: u8) -> io::Result<Self> {
+        let invalid = || unsupported("Invalid USB audio clock");
+        let mut id = ac.terminal_clock(terminal).ok_or_else(invalid)?;
         let (mut numerator, mut denominator) = (1u32, 1u32);
         let mut visited = [false; 256];
         loop {
             if std::mem::replace(&mut visited[usize::from(id)], true) {
-                return None;
+                return Err(invalid());
             }
             let control = Control::entity(ac, id, 0);
-            match ac.clock(id)? {
+            match ac.clock(id).ok_or_else(invalid)? {
                 Clock::Selector(inputs) => {
-                    let [pin] = control.get(file, 1).ok()?;
-                    id = *inputs.get(usize::from(pin.checked_sub(1)?))?;
+                    let [pin] = control.get(file, 1)?;
+                    id = *inputs
+                        .get(usize::from(pin.checked_sub(1).ok_or_else(invalid)?))
+                        .ok_or_else(invalid)?;
                 }
                 Clock::Multiplier(source) => {
-                    let num = u16::from_le_bytes(control.get(file, 1).ok()?);
-                    let den = u16::from_le_bytes(control.get(file, 2).ok()?);
+                    let num = u16::from_le_bytes(control.get(file, 1)?);
+                    let den = u16::from_le_bytes(control.get(file, 2)?);
                     if num == 0 || den == 0 {
-                        return None;
+                        return Err(invalid());
                     }
-                    numerator = numerator.checked_mul(u32::from(num))?;
-                    denominator = denominator.checked_mul(u32::from(den))?;
+                    numerator = numerator.checked_mul(u32::from(num)).ok_or_else(invalid)?;
+                    denominator = denominator
+                        .checked_mul(u32::from(den))
+                        .ok_or_else(invalid)?;
                     id = source;
                 }
                 Clock::Source { writable } => {
-                    let ranges = control
-                        .ranges::<12>(file, FREQUENCY)
-                        .ok()
-                        .unwrap_or_default();
+                    let ranges = if writable {
+                        control.ranges::<12>(file, FREQUENCY)
+                    } else {
+                        Ok(Vec::new())
+                    };
+                    let (ranges, range_error) = match ranges {
+                        Ok(ranges) => (ranges, None),
+                        Err(error) => (Vec::new(), Some(format_error(error))),
+                    };
                     let mut ranges: Vec<_> = ranges
                         .into_iter()
                         .map(|bytes| {
@@ -175,11 +230,18 @@ impl ClockRates {
                         })
                         .filter(|range| range.min != 0 && range.min <= range.max)
                         .collect();
-                    if !writable || ranges.is_empty() {
-                        let rate = u32::from_le_bytes(control.get(file, FREQUENCY).ok()?);
+                    if ranges.is_empty() {
+                        let rate = control
+                            .frequency(file)
+                            .and_then(uac::nonzero_rate)
+                            .map_err(|error| {
+                                range_error
+                                    .filter(|error| error.kind() != io::ErrorKind::Unsupported)
+                                    .unwrap_or(error)
+                            })?;
                         ranges = vec![RateRange::fixed(rate)];
                     }
-                    return Some(Self {
+                    return Ok(Self {
                         control,
                         writable,
                         ratio: (numerator, denominator),
@@ -189,47 +251,151 @@ impl ClockRates {
             }
         }
     }
+}
 
-    fn set_rate(&self, file: &File, requested: u32) -> io::Result<u32> {
-        let set = if self.writable {
-            self.control.set(file, FREQUENCY, requested.to_le_bytes())
-        } else {
-            Ok(())
-        };
-        let actual = self
-            .control
-            .get(file, FREQUENCY)
-            .map(u32::from_le_bytes)
-            .and_then(nonzero_rate);
-        let rate = actual.or(set.map(|()| requested))?;
-        uac::clock_rate(rate, self.ratio).ok_or_else(|| io::Error::other("Invalid USB clock rate"))
+fn unsupported(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, message)
+}
+
+fn format_error_kind(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
+    ) || matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EPIPE))
+}
+
+fn format_error(error: io::Error) -> io::Error {
+    if format_error_kind(&error) && error.kind() != io::ErrorKind::Unsupported {
+        io::Error::new(io::ErrorKind::Unsupported, error)
+    } else {
+        error
     }
 }
 
-fn endpoint_rate(file: &File, format: &Format, requested: u32) -> io::Result<u32> {
-    let fixed = format.rates.len() == 1 && format.rates[0].min == format.rates[0].max;
-    if fixed && !format.endpoint_rate_control {
-        return Ok(requested);
+fn remember_error(previous: &mut Option<io::Error>, error: io::Error) {
+    if previous
+        .as_ref()
+        .is_none_or(|previous| previous.kind() == io::ErrorKind::Unsupported)
+        || error.kind() != io::ErrorKind::Unsupported
+    {
+        *previous = Some(error);
     }
-    let control = Control::endpoint(format.endpoint.address);
-    let [low, middle, high, _] = requested.to_le_bytes();
-    let set = control.set(file, FREQUENCY, [low, middle, high]);
-    let actual = control
-        .get(file, FREQUENCY)
-        .map(|[low, middle, high]| u32::from_le_bytes([low, middle, high, 0]))
-        .and_then(nonzero_rate);
-    actual.or(set.map(|()| requested)).or_else(
-        |error| {
-            if fixed { Ok(requested) } else { Err(error) }
-        },
-    )
 }
 
-fn nonzero_rate(rate: u32) -> io::Result<u32> {
-    if rate == 0 {
-        return Err(io::Error::other("Invalid USB audio rate"));
+pub struct Device {
+    interfaces: Arc<usbfs::Interfaces>,
+    descriptors: Vec<u8>,
+    config: u8,
+}
+
+impl Device {
+    fn open(source: &Source) -> io::Result<Self> {
+        let (file, descriptors, config) = open_usb(source, jni::jni_str!("openAudio"))?;
+        let audio = uac::audio_interfaces(&descriptors, config);
+        Ok(Self {
+            interfaces: Arc::new(usbfs::Interfaces::audio(file, audio)),
+            descriptors,
+            config,
+        })
     }
-    Ok(rate)
+
+    fn input(&self) -> io::Result<(Input, Option<InputLevel>)> {
+        let interfaces = &self.interfaces;
+        let microframes = usbfs::microframes(&interfaces.file)?;
+        let mut functions = uac::parse(&self.descriptors, self.config, microframes);
+        if functions.is_empty() {
+            return Err(unsupported("No USB PCM capture interface"));
+        }
+        let mut clocks = HashMap::new();
+        let mut candidates = Vec::new();
+        let mut failure = None;
+        for (group, function) in functions.iter().enumerate() {
+            let ac = &function.control;
+            let control_file = if ac.version == Version::Two {
+                match interfaces.claim_interface(ac.interface) {
+                    Ok(()) => Some(&interfaces.file),
+                    Err(error) => {
+                        remember_error(&mut failure, error);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            for (index, format) in function.formats.iter().enumerate() {
+                let rate = if let Some(file) = control_file {
+                    let clock = clocks.entry((group, format.terminal)).or_insert_with(|| {
+                        match ClockRates::read(file, ac, format.terminal) {
+                            Ok(clock) => Some(clock),
+                            Err(error) => {
+                                remember_error(&mut failure, format_error(error));
+                                None
+                            }
+                        }
+                    });
+                    match clock.as_ref() {
+                        Some(clock) if !clock.writable => {
+                            let rate = clock.ranges[0].min;
+                            match format.capture_rate(rate, microframes, clock.ratio, true) {
+                                Ok(capture) => Some(uac::Rate {
+                                    capture,
+                                    clock: rate,
+                                }),
+                                Err(error) => {
+                                    remember_error(&mut failure, error);
+                                    None
+                                }
+                            }
+                        }
+                        Some(clock) => format.rate(&clock.ranges, microframes, clock.ratio),
+                        None => None,
+                    }
+                } else {
+                    format.rate(&format.rates, microframes, (1, 1))
+                };
+                if let Some(rate) = rate {
+                    candidates.push((group, index, rate));
+                }
+            }
+        }
+        candidates
+            .sort_by_key(|&(group, index, rate)| functions[group].formats[index].preference(rate));
+        for (group, index, selected) in candidates {
+            let function = &mut functions[group];
+            let format = &function.formats[index];
+            let endpoint = format.endpoint;
+            let control = function.control.interface;
+            if let Err(error) = interfaces
+                .claim_interface(control)
+                .and_then(|()| interfaces.claim_interface(endpoint.interface))
+            {
+                remember_error(&mut failure, error);
+                continue;
+            }
+            let clock = clocks
+                .get(&(group, format.terminal))
+                .and_then(Option::as_ref);
+            match configure(&interfaces.file, format, selected, clock, microframes) {
+                Ok(rate) => {
+                    let format = function.formats.swap_remove(index);
+                    let level = InputLevel::open(interfaces, &function.control, format.terminal);
+                    let input = Input {
+                        interfaces: Some(Arc::clone(interfaces)),
+                        size: format.queue_size(microframes),
+                        format,
+                        rate,
+                        read_only_clock: clock.is_some_and(|clock| !clock.writable),
+                    };
+                    return Ok((input, level));
+                }
+                Err(error) => {
+                    let _ = usbfs::alternate(&interfaces.file, endpoint.interface, 0);
+                    remember_error(&mut failure, format_error(error));
+                }
+            }
+        }
+        Err(failure.unwrap_or_else(|| unsupported("No supported USB PCM capture format")))
+    }
 }
 
 pub struct Input {
@@ -237,58 +403,10 @@ pub struct Input {
     format: Format,
     pub rate: u32,
     size: QueueSize,
+    read_only_clock: bool,
 }
 
 impl Input {
-    fn open(source: &Source) -> io::Result<(Self, Option<InputLevel>)> {
-        let (file, bytes, config) = open_usb(source, jni::jni_str!("openAudio"))?;
-        let mut stream = uac::parse(&bytes, config)
-            .ok_or_else(|| io::Error::other("No USB PCM capture interface"))?;
-        let microframes = usbfs::microframes(&file)?;
-        let ac = &stream.control;
-        let interfaces = Arc::new(usbfs::Interfaces::claim(
-            file,
-            Some(ac.interface),
-            stream.interface,
-        )?);
-        let file = &interfaces.file;
-        let mut clocks = HashMap::new();
-        let (index, selected) = uac::choose_format(&stream.formats, |format| match ac.version {
-            Version::One => format.rate(&format.rates, microframes, (1, 1)),
-            Version::Two => {
-                let clock = clocks
-                    .entry(format.terminal)
-                    .or_insert_with(|| ClockRates::read(file, ac, format.terminal))
-                    .as_ref()?;
-                format.rate(&clock.ranges, microframes, clock.ratio)
-            }
-        })
-        .ok_or_else(|| io::Error::other("No supported USB PCM capture format"))?;
-        let format = stream.formats.swap_remove(index);
-        let endpoint = format.endpoint;
-        let mut input = Self {
-            interfaces: Some(Arc::clone(&interfaces)),
-            size: format.queue_size(microframes),
-            format,
-            rate: selected.capture,
-        };
-        // UAC1 frequencies address the active endpoint. UAC2 frequencies address its clock.
-        if let Some(clock) = clocks.get(&input.format.terminal).and_then(Option::as_ref) {
-            input.rate = clock.set_rate(file, selected.clock)?;
-        }
-        usbfs::alternate(file, endpoint.interface, endpoint.alt)?;
-        if ac.version == Version::One {
-            input.rate = endpoint_rate(file, &input.format, selected.capture)?;
-        }
-        if input.rate == 0 || input.rate > input.format.max_rate(microframes) {
-            return Err(io::Error::other(
-                "USB audio rate exceeds the endpoint capacity",
-            ));
-        }
-        let level = InputLevel::open(&interfaces, ac, input.format.terminal);
-        Ok((input, level))
-    }
-
     pub fn start(
         mut self,
         mut writer: CaptureWriter,
@@ -299,6 +417,7 @@ impl Input {
         let thread = thread::Builder::new()
             .name("usb-audio".into())
             .spawn(move || {
+                let _ = audio_thread_priority::promote_current_thread_to_real_time(0, self.rate);
                 let active = |writer: &CaptureWriter| !stopped.load(Relaxed) && !writer.stopped();
                 let interfaces = self.interfaces.take().expect("claimed audio interfaces");
                 let endpoint = self.format.endpoint;
@@ -306,6 +425,8 @@ impl Input {
                     usbfs::Queue::start(interfaces, endpoint, self.size, || active(&writer))
                         .and_then(|mut queue| {
                             let mut frames = Vec::new();
+                            let mut health =
+                                CaptureHealth::new(self.read_only_clock.then_some(self.rate));
                             let result = loop {
                                 if !active(&writer) {
                                     break Ok(());
@@ -323,12 +444,27 @@ impl Input {
                                             return Err(io::Error::from_raw_os_error(-status));
                                         }
                                         frames.clear();
+                                        let mut has_success = false;
+                                        let mut has_error = status != 0;
                                         if status == 0 || status == -libc::EXDEV {
-                                            for packet in transfer.packets().flatten() {
-                                                frames.extend(self.format.pcm(packet));
+                                            for packet in transfer.packets() {
+                                                if let Some(packet) = packet {
+                                                    has_success = true;
+                                                    frames.extend(self.format.pcm(packet));
+                                                } else {
+                                                    has_error = true;
+                                                }
                                             }
                                         }
-                                        writer.write(frames.iter().copied());
+                                        health.observe(
+                                            Instant::now(),
+                                            has_success,
+                                            has_error,
+                                            frames.len(),
+                                        )?;
+                                        if !frames.is_empty() {
+                                            writer.write(frames.iter().copied());
+                                        }
                                         Ok(())
                                     })
                                 {
@@ -348,6 +484,57 @@ impl Input {
             thread: Some(thread),
         })
     }
+}
+
+fn configure(
+    file: &File,
+    format: &Format,
+    selected: uac::Rate,
+    clock: Option<&ClockRates>,
+    microframes: bool,
+) -> io::Result<u32> {
+    let endpoint = format.endpoint;
+    // UAC1 frequencies address the active endpoint. UAC2 frequencies address its clock.
+    let (control, ranges, ratio) = if let Some(clock) = clock {
+        (clock.control, clock.ranges.as_slice(), clock.ratio)
+    } else {
+        usbfs::alternate(file, endpoint.interface, endpoint.alt)?;
+        if !format.endpoint_rate_control {
+            return Ok(selected.capture);
+        }
+        (
+            Control::endpoint(endpoint.address),
+            format.rates.as_slice(),
+            (1, 1),
+        )
+    };
+    let read_only = clock.is_some_and(|clock| !clock.writable);
+    let capture_rate = |rate| format.capture_rate(rate, microframes, ratio, read_only);
+    let rate = if read_only {
+        uac::validate_rate(control.frequency(file)?, ranges, true)?
+    } else {
+        let rates = std::iter::once(selected)
+            .chain(format.fallback_rates(ranges, selected, microframes, ratio))
+            .map(|rate| rate.clock);
+        uac::negotiate_rate(
+            rates,
+            |rate| control.set_frequency(file, rate).map_err(format_error),
+            || match control.frequency(file) {
+                Ok(rate) => {
+                    let rate = uac::validate_rate(rate, ranges, false)?;
+                    capture_rate(rate)?;
+                    Ok(Some(rate))
+                }
+                Err(error) if error.raw_os_error() == Some(libc::EPIPE) => Ok(None),
+                Err(error) => Err(format_error(error)),
+            },
+        )?
+    };
+    let rate = capture_rate(rate)?;
+    if clock.is_some() {
+        usbfs::alternate(file, endpoint.interface, endpoint.alt)?;
+    }
+    Ok(rate)
 }
 
 impl Drop for Input {
@@ -420,7 +607,7 @@ impl Volume {
         Some(uac::db_to_slider(db, self.min, self.max))
     }
 
-    fn set(&self, file: &File, slider: f32) {
+    fn set(&self, file: &File, slider: f32, active: impl FnOnce() -> bool) {
         let target = uac::slider_to_db(slider, self.min, self.max);
         let db = self
             .ranges
@@ -431,7 +618,9 @@ impl Volume {
                     .abs()
                     .total_cmp(&(f32::from(b) - target).abs())
             });
-        if let Some(db) = db {
+        if let Some(db) = db
+            && active()
+        {
             let _ = self.control.set(file, VOLUME, db.to_le_bytes());
         }
     }
@@ -498,20 +687,23 @@ impl InputLevel {
         Some(all_muted)
     }
 
-    pub fn set_volume(&self, target: f32) {
+    pub fn set_volume(&self, target: f32, active: impl Fn() -> bool) {
         if let Some(interfaces) = self.interfaces.upgrade()
             && let Some(levels) = self.levels(&interfaces.file)
         {
             let scaled = self.balance.scale(&levels, target);
             for (volume, slider) in self.volumes.iter().zip(scaled) {
-                volume.set(&interfaces.file, slider);
+                volume.set(&interfaces.file, slider, &active);
             }
         }
     }
 
-    pub fn set_muted(&self, muted: bool) {
+    pub fn set_muted(&self, muted: bool, active: impl Fn() -> bool) {
         if let Some(interfaces) = self.interfaces.upgrade() {
             for &control in &self.mutes {
+                if !active() {
+                    break;
+                }
                 let _ = control.set(&interfaces.file, MUTE, [u8::from(muted)]);
             }
         }

@@ -98,7 +98,7 @@ Install the signed APK with `adb install -r softsink-signed.apk` or by opening t
 Connecting and permissions:
 
 - **USB OTG**: Connect the capture card through a USB OTG adapter or hub. Android offers to open Softsink when a capture card is plugged in.
-- **Permissions**: Softsink asks for camera access (Android requires it before granting USB access to video devices), microphone access (for the capture card's audio), and USB access to the card.
+- **Permissions**: Softsink asks for camera access (`CAMERA`, which Android requires before granting USB access to video devices) and USB access to the card. Both video and audio are read over that USB access, without requesting microphone access.
 - **Graphics**: Requires Vulkan with mailbox presentation.
 - **Android 10**: Some unpatched Android 10 devices cannot grant USB access to video devices to apps at all. This is an Android 10 platform limitation.
 

@@ -1,11 +1,11 @@
 use std::error::Error;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use audioadapter_buffers::direct::InterleavedSlice;
@@ -31,7 +31,7 @@ type Streams = (CaptureStream, Stream);
 const BUFFER_FRAMES: usize = 256;
 // A larger cushion tolerates more scheduling jitter at the cost of audio latency.
 const CUSHION_MS: usize = 10;
-const MAX_DRIFT: f64 = 0.005;
+pub(crate) const MAX_DRIFT: f64 = 0.005;
 // Long enough for an output that has to wake up, such as a suspended
 // Bluetooth sink, before a start counts as failed.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,6 +46,8 @@ struct Session {
     failed: AtomicBool,
     depth_ms: AtomicU32,
     underruns: AtomicU32,
+    control_epoch: AtomicUsize,
+    pending_edits: Mutex<usize>,
     /// Whether the platform controls the paired input's own recording
     /// level, which then takes the place of the software volume.
     has_level: AtomicBool,
@@ -71,18 +73,53 @@ impl Session {
         self.input_muted.store(muted, Relaxed);
     }
 
-    /// Publishes what `level` reports and which controls it has.
-    fn show(&self, level: Option<&InputLevel>) {
-        let volume = level.and_then(InputLevel::volume);
+    fn external(&self, epoch: usize) -> bool {
+        epoch & 1 == 0 && self.control_epoch.load(Acquire) == epoch
+    }
+
+    /// Publishes both controls before making them visible for this mode.
+    fn show(&self, volume: Option<f32>, muted: Option<bool>, epoch: usize) {
         if let Some(volume) = volume {
             self.show_level(volume);
         }
         self.has_level.store(volume.is_some(), Relaxed);
-        let muted = level.and_then(InputLevel::muted);
         if let Some(muted) = muted {
             self.show_mute(muted);
         }
         self.has_mute.store(muted.is_some(), Relaxed);
+        self.control_epoch.store(epoch, Release);
+    }
+
+    fn edit(&self, requests: &Sender<Message>, message: Message, publish: impl FnOnce()) {
+        let mut pending = self.pending_edits.lock().unwrap();
+        if requests.send(message).is_ok() {
+            *pending += 1;
+            publish();
+        }
+    }
+}
+
+/// What the volume slider or mute button acts on. Each platform module sets
+/// `EXTERNAL_CONTROL` to the kind its input controls are, so a build uses
+/// the other external kind only in tests.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlKind {
+    /// The operating system's control of the paired input.
+    System,
+    /// The card's own control, which Softsink sets directly.
+    Hardware,
+    /// Softsink's own playback volume or mute.
+    Software,
+}
+
+impl ControlKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Hardware => "hardware",
+            Self::Software => "software",
+        }
     }
 }
 
@@ -94,9 +131,10 @@ pub struct Readings {
     /// The source has a sound card, but audio could not start or has stopped.
     pub unavailable: bool,
     /// The paired input's own recording level, where the platform controls
-    /// it.
+    /// it and the software volume is not forced.
     pub level: Option<f32>,
-    /// The paired input's own mute, where the platform controls it.
+    /// The paired input's own mute, where the platform controls it and the
+    /// software mute is not forced.
     pub input_muted: Option<bool>,
     pub figures: Option<Figures>,
 }
@@ -116,19 +154,67 @@ enum Message {
     /// A stream of the selected source failed.
     Failed,
     /// A recording level for the paired input.
-    Level(f32),
+    Level(f32, usize),
     /// A mute state for the paired input.
-    Mute(bool),
+    Mute(bool, usize),
+    /// A request to read the paired input's controls now.
+    Poll,
     #[cfg(target_os = "android")]
     Quit,
 }
 
 /// The playback volume and mute. Where the paired input has a recording
-/// level or mute of its own, that replaces the matching one here.
+/// level or mute of its own, that replaces the matching one here unless
+/// software controls are forced.
 #[derive(Default)]
 struct Gain {
     volume: AtomicU32,
     muted: AtomicBool,
+    /// A mode change advances the epoch. Odd epochs force software volume.
+    control_epoch: AtomicUsize,
+}
+
+impl Gain {
+    fn current(&self, session: &Session) -> f32 {
+        let external = session.external(self.control_epoch.load(Acquire));
+        if self.muted.load(Relaxed) && !(external && session.has_mute.load(Relaxed)) {
+            0.0
+        } else if external && session.has_level.load(Relaxed) {
+            if f32::from_bits(session.level.load(Relaxed)) == 0.0 {
+                0.0
+            } else {
+                1.0
+            }
+        } else {
+            f32::from_bits(self.volume.load(Relaxed))
+        }
+    }
+
+    fn refresh_controls(&self, session: &Session, level: Option<&InputLevel>) {
+        let epoch = self.control_epoch.load(Acquire);
+        if epoch & 1 != 0
+            || (cfg!(target_os = "android") && session.stopped())
+            || *session.pending_edits.lock().unwrap() != 0
+        {
+            return;
+        }
+        let volume = level.and_then(InputLevel::volume);
+        if self.control_epoch.load(Acquire) != epoch {
+            return;
+        }
+        let muted = level.and_then(InputLevel::muted);
+        // A control read can overlap an edit whose value playback already uses.
+        let pending = session.pending_edits.lock().unwrap();
+        if *pending == 0 && self.control_epoch.load(Acquire) == epoch {
+            session.show(volume, muted, epoch);
+        }
+    }
+
+    fn accepts_edit(&self, session: &Session, epoch: usize) -> bool {
+        self.control_epoch.load(Acquire) == epoch
+            && session.external(epoch)
+            && (!cfg!(target_os = "android") || !session.stopped())
+    }
 }
 
 pub struct Audio {
@@ -140,7 +226,7 @@ pub struct Audio {
 }
 
 impl Audio {
-    pub fn new(volume: f32, muted: bool) -> io::Result<Self> {
+    pub fn new(volume: f32, muted: bool, forced: bool) -> io::Result<Self> {
         let (requests, receiver) = mpsc::channel();
         let gain = Arc::new(Gain::default());
         let worker_gain = Arc::clone(&gain);
@@ -157,7 +243,22 @@ impl Audio {
         #[cfg(not(target_os = "android"))]
         drop(worker);
         audio.set_gain(volume, muted);
+        audio.gain.control_epoch.store(usize::from(forced), Release);
         Ok(audio)
+    }
+
+    /// Makes the software volume and mute apply even where the paired
+    /// input has its own. Releasing them reads the input's controls again,
+    /// since they go unread while forced.
+    pub fn force_software(&self, forced: bool) {
+        let epoch = self.gain.control_epoch.load(Relaxed);
+        if (epoch & 1 != 0) == forced {
+            return;
+        }
+        self.gain.control_epoch.fetch_add(1, Release);
+        if !forced {
+            let _ = self.requests.send(Message::Poll);
+        }
     }
 
     pub fn set_gain(&self, volume: f32, muted: bool) {
@@ -168,20 +269,28 @@ impl Audio {
     /// Sets the paired input's own recording level, where `readings`
     /// reports one.
     pub fn set_level(&self, volume: f32) {
-        let volume = unit(volume);
-        if let Some((_, session)) = &self.current {
-            session.show_level(volume);
+        let epoch = self.gain.control_epoch.load(Acquire);
+        if let Some((_, session)) = &self.current
+            && session.external(epoch)
+        {
+            let volume = unit(volume);
+            session.edit(&self.requests, Message::Level(volume, epoch), || {
+                session.show_level(volume);
+            });
         }
-        let _ = self.requests.send(Message::Level(volume));
     }
 
     /// Mutes or unmutes the paired input itself, where `readings` reports
     /// its mute.
     pub fn set_input_muted(&self, muted: bool) {
-        if let Some((_, session)) = &self.current {
-            session.show_mute(muted);
+        let epoch = self.gain.control_epoch.load(Acquire);
+        if let Some((_, session)) = &self.current
+            && session.external(epoch)
+        {
+            session.edit(&self.requests, Message::Mute(muted, epoch), || {
+                session.show_mute(muted);
+            });
         }
-        let _ = self.requests.send(Message::Mute(muted));
     }
 
     pub fn readings(&self) -> Readings {
@@ -189,17 +298,14 @@ impl Audio {
             return Readings::default();
         };
         let stream_id = session.started.load(Acquire);
+        let external = session.external(self.gain.control_epoch.load(Acquire));
         Readings {
             sound_card: session.sound_card.load(Relaxed),
             available: session.available.load(Relaxed),
             unavailable: session.unavailable.load(Relaxed),
-            level: session
-                .has_level
-                .load(Relaxed)
+            level: (external && session.has_level.load(Relaxed))
                 .then(|| f32::from_bits(session.level.load(Relaxed))),
-            input_muted: session
-                .has_mute
-                .load(Relaxed)
+            input_muted: (external && session.has_mute.load(Relaxed))
                 .then(|| session.input_muted.load(Relaxed)),
             figures: (stream_id != 0 && !session.stopped()).then(|| Figures {
                 stream_id,
@@ -294,8 +400,36 @@ fn unit(volume: f32) -> f32 {
     }
 }
 
+#[derive(Default)]
+struct ControlEdits {
+    level: Option<(f32, usize)>,
+    mute: Option<(bool, usize)>,
+    count: usize,
+}
+
+impl ControlEdits {
+    fn drain(mut message: Message, requests: &Receiver<Message>) -> (Self, Option<Message>) {
+        let mut edits = Self::default();
+        loop {
+            match message {
+                Message::Level(volume, epoch) => edits.level = Some((volume, epoch)),
+                Message::Mute(muted, epoch) => edits.mute = Some((muted, epoch)),
+                other => return (edits, Some(other)),
+            }
+            edits.count += 1;
+            match requests.try_recv() {
+                Ok(next) => message = next,
+                Err(_) => return (edits, None),
+            }
+        }
+    }
+}
+
 fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
     let mut current: Option<(Source, Arc<Session>, Sender<Message>)> = None;
+    // USB claims outlive the capture stream while the selected source retries.
+    #[cfg(target_os = "android")]
+    let mut device = None;
     // The open streams, and when they opened until they first play.
     let mut playing: Option<(Streams, Option<Instant>)> = None;
     // The paired input's own recording level and mute, polled so the
@@ -304,22 +438,28 @@ fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
     let mut level: Option<InputLevel> = None;
     let mut edited = Instant::now();
     let mut stream_id = 0;
+    let mut retry = true;
+    let mut pending = None;
     // Set once a failure is printed, and cleared when audio plays or the
     // source changes, so each outage prints one line.
     let reported = Arc::new(AtomicBool::new(false));
     loop {
         // Streams that play need no checking: a failure arrives as a message.
-        let message = match &playing {
-            Some((_, Some(_))) => requests.recv_timeout(Duration::from_millis(50)),
-            None if current.is_some() => requests.recv_timeout(Duration::from_secs(1)),
-            _ if level.is_some() => requests.recv_timeout(Duration::from_millis(500)),
-            _ => requests.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        let message = match pending.take() {
+            Some(message) => Ok(message),
+            None => match &playing {
+                Some((_, Some(_))) => requests.recv_timeout(Duration::from_millis(50)),
+                None if current.is_some() && retry => requests.recv_timeout(Duration::from_secs(1)),
+                _ if level.is_some() => requests.recv_timeout(Duration::from_millis(500)),
+                _ => requests.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            },
         };
-        if matches!(message, Err(RecvTimeoutError::Timeout))
-            && edited.elapsed() >= Duration::from_secs(1)
+        if (matches!(message, Ok(Message::Poll))
+            || matches!(message, Err(RecvTimeoutError::Timeout))
+                && edited.elapsed() >= Duration::from_secs(1))
             && let (Some(level), Some((_, session, _))) = (&level, &current)
         {
-            session.show(Some(level));
+            gain.refresh_controls(session, Some(level));
         }
         match message {
             #[cfg(target_os = "android")]
@@ -327,25 +467,47 @@ fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
             Ok(Message::Select(selected)) => {
                 playing = None;
                 level = None;
+                #[cfg(target_os = "android")]
+                {
+                    device = None;
+                }
                 current = selected;
+                retry = true;
                 reported.store(false, Relaxed);
             }
-            Ok(Message::Level(volume)) => {
-                if let (Some(level), Some((_, session, _))) = (&level, &current) {
-                    level.set_volume(volume);
-                    session.show_level(volume);
-                    edited = Instant::now();
+            Ok(message @ (Message::Level(..) | Message::Mute(..))) => {
+                let (edits, next) = ControlEdits::drain(message, &requests);
+                pending = next;
+                if let Some((_, session, _)) = &current {
+                    if let Some(level) = &level {
+                        if let Some((volume, epoch)) = edits.level {
+                            let active = || gain.accepts_edit(session, epoch);
+                            if active() {
+                                level.set_volume(
+                                    volume,
+                                    #[cfg(target_os = "android")]
+                                    active,
+                                );
+                                edited = Instant::now();
+                            }
+                        }
+                        if let Some((muted, epoch)) = edits.mute {
+                            let active = || gain.accepts_edit(session, epoch);
+                            if active() {
+                                level.set_muted(
+                                    muted,
+                                    #[cfg(target_os = "android")]
+                                    active,
+                                );
+                                edited = Instant::now();
+                            }
+                        }
+                    }
+                    *session.pending_edits.lock().unwrap() -= edits.count;
                 }
                 continue;
             }
-            Ok(Message::Mute(muted)) => {
-                if let (Some(level), Some((_, session, _))) = (&level, &current) {
-                    level.set_muted(muted);
-                    session.show_mute(muted);
-                    edited = Instant::now();
-                }
-                continue;
-            }
+            Ok(Message::Poll) => continue,
             // Both streams can report one outage. The second report must not
             // cut short the wait before the next attempt.
             Ok(Message::Failed) if playing.is_none() => continue,
@@ -355,11 +517,6 @@ fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
                 {
                     if session.stopped() {
                         playing = None;
-                        #[cfg(target_os = "android")]
-                        {
-                            level = None;
-                            session.show(None);
-                        }
                         if session.failed.load(Relaxed) {
                             session.unavailable.store(true, Relaxed);
                         }
@@ -372,6 +529,11 @@ fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
                         start_failed(session, &reported, "Audio playback timed out");
                         playing = None;
                     }
+                    #[cfg(target_os = "android")]
+                    if playing.is_none() {
+                        level = None;
+                        session.show(None, None, gain.control_epoch.load(Relaxed));
+                    }
                     continue;
                 }
             }
@@ -380,12 +542,16 @@ fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
         let Some((source, session, wake)) = &current else {
             continue;
         };
-        if session.cancelled.load(Relaxed) {
+        if !retry || session.cancelled.load(Relaxed) {
             continue;
         }
         // A sound card can register after its video node, so a source
         // without one is looked up again on the next pass.
-        let Some(pair) = paired_input(source) else {
+        let Some(pair) = paired_input(
+            source,
+            #[cfg(target_os = "android")]
+            &mut device,
+        ) else {
             continue;
         };
         session.sound_card.store(true, Relaxed);
@@ -394,15 +560,31 @@ fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
         session.underruns.store(0, Relaxed);
         stream_id += 1;
         let result = pair().and_then(|(device, host, input_level)| {
-            // A reopened input can lose the controls it had.
-            session.show(input_level.as_ref());
+            // A reopened input can lose the controls it had. Forced
+            // controls stay unread until released.
+            gain.refresh_controls(session, input_level.as_ref());
             level = input_level;
             open((device, host), session, &gain, &reported, wake, stream_id)
         });
         match result {
             Ok(Some(streams)) => playing = Some((streams, Some(Instant::now()))),
             Ok(None) => session.unavailable.store(true, Relaxed),
-            Err(error) => start_failed(session, &reported, error),
+            Err(error) => {
+                #[cfg(target_os = "android")]
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::Unsupported)
+                {
+                    retry = false;
+                    device = None;
+                }
+                start_failed(session, &reported, error);
+            }
+        }
+        #[cfg(target_os = "android")]
+        if playing.is_none() {
+            level = None;
+            session.show(None, None, gain.control_epoch.load(Relaxed));
         }
     }
 }
@@ -538,16 +720,7 @@ fn open(
     };
 
     let gain = Arc::clone(gain);
-    let current_gain = move |session: &Session| {
-        if gain.muted.load(Relaxed) && !session.has_mute.load(Relaxed) {
-            0.0
-        } else if session.has_level.load(Relaxed) {
-            1.0
-        } else {
-            f32::from_bits(gain.volume.load(Relaxed))
-        }
-    };
-    let mut previous_gain = current_gain(session);
+    let mut previous_gain = gain.current(session);
     let mut priming = true;
     let output_session = Arc::clone(session);
     let playback = output.build_output_stream(
@@ -574,7 +747,7 @@ fn open(
                 resampler.reset();
             }
 
-            let gain = current_gain(&output_session);
+            let gain = gain.current(&output_session);
             let mut played = false;
             if !priming || fill >= desired {
                 priming = false;
@@ -624,7 +797,7 @@ fn open(
             previous_gain = gain;
             let depth_ms = consumer.slots() as f32 * 1000.0 / input_rate as f32;
             output_session.depth_ms.store(depth_ms.to_bits(), Relaxed);
-            if played {
+            if played || cfg!(target_os = "android") {
                 output_session.started.store(stream_id, Release);
             }
         },
@@ -657,6 +830,48 @@ fn ratio_adjustment(fill: usize, target: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edits_keep_only_the_latest_values_before_the_next_command() {
+        let (send, receive) = mpsc::channel();
+        for message in [
+            Message::Mute(true, 0),
+            Message::Level(0.5, 0),
+            Message::Mute(false, 0),
+            Message::Poll,
+            Message::Level(0.25, 2),
+        ] {
+            send.send(message).unwrap();
+        }
+        let (edits, pending) = ControlEdits::drain(Message::Level(1.0, 0), &receive);
+        assert_eq!(edits.level, Some((0.5, 0)));
+        assert_eq!(edits.mute, Some((false, 0)));
+        assert_eq!(edits.count, 4);
+        assert!(matches!(pending, Some(Message::Poll)));
+        assert!(matches!(receive.try_recv(), Ok(Message::Level(0.25, 2))));
+    }
+
+    #[test]
+    fn external_zero_is_silent_and_force_changes_wait_for_fresh_controls() {
+        let gain = Gain::default();
+        gain.volume.store(0.5_f32.to_bits(), Relaxed);
+        let session = Session::default();
+        session.show(Some(0.0), None, 0);
+        assert_eq!(gain.current(&session), 0.0);
+
+        gain.control_epoch.store(1, Release);
+        assert_eq!(gain.current(&session), 0.5);
+        assert!(!gain.accepts_edit(&session, 0));
+
+        gain.control_epoch.store(2, Release);
+        assert_eq!(gain.current(&session), 0.5);
+        assert!(!gain.accepts_edit(&session, 0));
+        assert!(!gain.accepts_edit(&session, 2));
+
+        session.show(Some(0.25), None, 2);
+        assert!(gain.accepts_edit(&session, 2));
+        assert_eq!(gain.current(&session), 1.0);
+    }
 
     #[test]
     fn a_balance_survives_a_level_of_zero() {

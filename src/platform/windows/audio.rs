@@ -23,7 +23,11 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{GUID, HSTRING, PWSTR};
 
+use crate::audio::ControlKind;
 use crate::capture::Source;
+
+/// The kind of control `InputLevel` provides.
+pub const EXTERNAL_CONTROL: ControlKind = ControlKind::System;
 
 type InputResult = Result<(Device, Host, Option<InputLevel>), Box<dyn Error>>;
 

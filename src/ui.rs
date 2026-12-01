@@ -6,14 +6,14 @@ use std::time::{Duration, Instant};
 use egui::containers::menu::{MenuButton, MenuConfig, SubMenuButton};
 use egui::{
     Align, Align2, Button, Color32, CornerRadius, CursorIcon, Event, FontData, FontDefinitions,
-    FontFamily, FontId, Frame, Id, Margin, Order, PointerButton, Popup, PopupCloseBehavior, Rect,
-    RichText, Sense, Shadow, Slider, Stroke, TextStyle, pos2, vec2,
+    FontFamily, FontId, Frame, Id, LayerId, Margin, Order, PointerButton, Popup,
+    PopupCloseBehavior, Rect, RichText, Sense, Shadow, Slider, Stroke, TextStyle, pos2, vec2,
 };
 use egui_wgpu::ScreenDescriptor;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::window::{ResizeDirection, Window};
 
-use crate::audio::{Audio, Readings};
+use crate::audio::{Audio, ControlKind, Readings};
 use crate::capture::{Command, Mode, Source, Status};
 use crate::icon;
 use crate::orientation::{Orientation, Rotation};
@@ -426,16 +426,14 @@ impl Ui {
             );
         } else if self.settings.stats
             && let Some(mode) = mode
-            && readout(
-                &ctx,
-                top,
-                mode,
-                stats,
-                &audio.readings(),
-                self.settings.breakdown,
-            )
+            && let Some(toggled) =
+                readout(&ctx, top, mode, stats, &audio.readings(), &self.settings)
         {
-            self.settings.breakdown = !self.settings.breakdown;
+            let open = match toggled {
+                Breakdown::Latency => &mut self.settings.breakdown,
+                Breakdown::Audio => &mut self.settings.audio_breakdown,
+            };
+            *open = !*open;
             self.save_settings();
         }
         if let Some(edge) = self.edge {
@@ -584,7 +582,7 @@ impl Ui {
                     .config(config)
                     .ui(ui, |ui| {
                         ui.set_min_width(MENU_WIDTH);
-                        self.options(ui);
+                        self.options(ui, audio);
                     });
                 let readings = audio.readings();
                 if readings.available || readings.unavailable {
@@ -719,7 +717,7 @@ impl Ui {
                                 ui.add_space(8.0);
                             }
                             section(ui, "Options");
-                            self.options(ui);
+                            self.options(ui, audio);
                         });
                 });
             })
@@ -768,7 +766,7 @@ impl Ui {
         }
     }
 
-    fn options(&mut self, ui: &mut egui::Ui) {
+    fn options(&mut self, ui: &mut egui::Ui, audio: &Audio) {
         if ui
             .add(Button::selectable(self.settings.stats, "Show stats"))
             .clicked()
@@ -787,12 +785,24 @@ impl Ui {
             self.save_settings();
             self.update_inhibition();
         }
+        if ui
+            .add(Button::selectable(
+                self.settings.force_software_volume,
+                "Force software volume",
+            ))
+            .clicked()
+        {
+            self.settings.force_software_volume = !self.settings.force_software_volume;
+            self.save_settings();
+            audio.force_software(self.settings.force_software_volume);
+        }
     }
 
-    /// Shows the mute button and volume slider. Where the paired input has
-    /// a recording level or mute of its own, they set that, so other
-    /// programs recording the card hear the same; otherwise they set
-    /// Softsink's playback.
+    /// Shows the mute button and volume slider. Where `audio` reports a
+    /// recording level or mute of the paired input's own, they set that, so
+    /// other programs recording the card hear the same; otherwise, and
+    /// always while the software volume is forced, they set Softsink's
+    /// playback.
     fn audio_controls(&mut self, ui: &mut egui::Ui, audio: &Audio, width: f32, unavailable: bool) {
         let readings = audio.readings();
         let mut volume = readings.level.unwrap_or(self.settings.volume);
@@ -1235,18 +1245,26 @@ fn overlay_frame() -> Frame {
         .shadow(SHADOW)
 }
 
-/// Shows the readout, with the parts of the latency under it while
-/// `breakdown` is set, and returns whether the "Latency" label or the arrow
-/// after it, which toggle them, was clicked. The Audio row follows `audio`
-/// as it is now, while its figures come from `stats`.
+/// A readout row whose label and arrow show or hide the rows under it.
+enum Breakdown {
+    Latency,
+    Audio,
+}
+
+/// Shows the readout, with the parts of the latency under it while the
+/// `breakdown` setting is on and what the volume and mute act on under the
+/// Audio row while `audio_breakdown` is on, and returns the row whose label
+/// or arrow was clicked. The audio rows follow `audio` as it is now, while
+/// the audio figures come from `stats`.
 fn readout(
     ctx: &egui::Context,
     top: f32,
     mode: Mode,
     stats: &Stats,
     audio: &Readings,
-    breakdown: bool,
-) -> bool {
+    settings: &Settings,
+) -> Option<Breakdown> {
+    let forced = settings.force_software_volume;
     // Figures from a source that stopped sending frames show as placeholders.
     let fresh = stats
         .last_present
@@ -1260,6 +1278,7 @@ fn readout(
                 .is_some_and(|live| live.stream_id == sample.stream_id)
     });
     let mut toggle = Rect::NOTHING;
+    let mut audio_toggle = None;
     let readout = egui::Area::new(Id::unique("readout"))
         .order(Order::Foreground)
         .fixed_pos(pos2(12.0, top + 12.0))
@@ -1300,13 +1319,37 @@ fn readout(
                     ),
                 ];
                 // The label column fits every row, shown or not, and the
-                // arrow after "Latency", so toggling the parts changes only
-                // the height.
+                // arrows after "Latency" and "Audio", so toggling the parts
+                // changes only the height.
                 let gap = 4.0;
+                let arrow = gap + READOUT_SIZE;
                 let label = rows
                     .iter()
                     .map(|&(name, indent, _)| indent + text_width(ui, name))
-                    .fold(text_width(ui, "Latency") + gap + READOUT_SIZE, f32::max);
+                    .chain(["Volume", "Mute"].map(|name| INDENT + text_width(ui, name)))
+                    .chain(["Latency", "Audio"].map(|name| text_width(ui, name) + arrow))
+                    .fold(0.0, f32::max);
+                let spacing = ui.spacing().item_spacing.x;
+                // The audio figures, and the volume and mute values, which
+                // fit every text they can show with the option as it is.
+                let audio_figures_width = 2.0 * number
+                    + text_width(ui, "ms buffer")
+                    + text_width(ui, "underruns")
+                    + 3.0 * spacing;
+                let kinds: &[ControlKind] = if forced {
+                    &[ControlKind::Software]
+                } else {
+                    &[platform::audio::EXTERNAL_CONTROL, ControlKind::Software]
+                };
+                let control_width = kinds
+                    .iter()
+                    .map(|&kind| control_text(kind, forced))
+                    .chain(["-".into(), "unavailable".into()])
+                    .map(|text| text_width(ui, &text))
+                    .fold(0.0, f32::max);
+                // The readout is as wide as the audio rows, shown or not, so
+                // it keeps its width as a sound card comes and goes.
+                ui.set_min_width(label + spacing + audio_figures_width.max(control_width));
                 ui.horizontal(|ui| {
                     // Room for the label cell of the rows below and the item
                     // spacing after it.
@@ -1316,14 +1359,14 @@ fn readout(
                     }
                 });
                 for (name, indent, spread) in rows {
-                    if indent > 0.0 && !breakdown {
+                    if indent > 0.0 && !settings.breakdown {
                         continue;
                     }
                     ui.horizontal(|ui| {
                         ui.add_space(indent);
                         let rect = cell(ui, name, label - indent, Align2::LEFT_TOP, WEAK);
                         if name == "Latency" {
-                            let right = rect.left() + text_width(ui, name) + gap + READOUT_SIZE;
+                            let right = rect.left() + text_width(ui, name) + arrow;
                             toggle = Rect::from_min_max(rect.min, pos2(right, rect.bottom()));
                         }
                         for value in [
@@ -1341,16 +1384,20 @@ fn readout(
                 if audio.sound_card {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        cell(ui, "Audio", label, Align2::LEFT_TOP, WEAK);
+                        let rect = cell(ui, "Audio", label, Align2::LEFT_TOP, WEAK);
+                        let right = rect.left() + text_width(ui, "Audio") + arrow;
+                        audio_toggle =
+                            Some(Rect::from_min_max(rect.min, pos2(right, rect.bottom())));
                         if audio.unavailable {
                             // The word takes the width of the figures it
                             // replaces, so the readout keeps its width.
-                            let spacing = ui.spacing().item_spacing.x;
-                            let width = 2.0 * number
-                                + text_width(ui, "ms buffer")
-                                + text_width(ui, "underruns")
-                                + 3.0 * spacing;
-                            cell(ui, "unavailable", width, Align2::LEFT_TOP, WEAK);
+                            cell(
+                                ui,
+                                "unavailable",
+                                audio_figures_width,
+                                Align2::LEFT_TOP,
+                                WEAK,
+                            );
                             return;
                         }
                         let depth = figure(audio_figures.map(|sample| sample.depth_ms));
@@ -1361,6 +1408,32 @@ fn readout(
                         cell(ui, &underruns, number, Align2::RIGHT_TOP, TEXT);
                         ui.label(RichText::new("underruns").color(WEAK));
                     });
+                    let kind = |external: bool| {
+                        if external {
+                            platform::audio::EXTERNAL_CONTROL
+                        } else {
+                            ControlKind::Software
+                        }
+                    };
+                    let controls = [
+                        ("Volume", kind(audio.level.is_some())),
+                        ("Mute", kind(audio.input_muted.is_some())),
+                    ];
+                    for (name, kind) in controls.into_iter().filter(|_| settings.audio_breakdown) {
+                        ui.horizontal(|ui| {
+                            ui.add_space(INDENT);
+                            cell(ui, name, label - INDENT, Align2::LEFT_TOP, WEAK);
+                            // The controls are known once audio plays.
+                            let (text, color) = if audio.unavailable {
+                                ("unavailable".into(), WEAK)
+                            } else if audio.figures.is_none() {
+                                ("-".into(), TEXT)
+                            } else {
+                                (control_text(kind, forced), TEXT)
+                            };
+                            cell(ui, &text, control_width, Align2::LEFT_TOP, color);
+                        });
+                    }
                 }
                 // The graphs span the width of the text above them.
                 let width = ui.min_rect().width();
@@ -1382,19 +1455,43 @@ fn readout(
             });
         });
     // The readout takes no input, so it never covers the controls and menus
-    // around it. Only the "Latency" label and the arrow after it, in an area
-    // of their own drawn just above the readout, take clicks.
-    let toggle = egui::Area::new(Id::unique("breakdown"))
+    // around it. Only the "Latency" and "Audio" labels and the arrows after
+    // them, in areas of their own drawn just above the readout, take clicks.
+    let layer = readout.response.layer_id;
+    let latency = arrow_toggle(ctx, "breakdown", toggle, settings.breakdown, layer);
+    let audio = audio_toggle.is_some_and(|rect| {
+        arrow_toggle(
+            ctx,
+            "audio_breakdown",
+            rect,
+            settings.audio_breakdown,
+            layer,
+        )
+    });
+    if latency {
+        Some(Breakdown::Latency)
+    } else if audio {
+        Some(Breakdown::Audio)
+    } else {
+        None
+    }
+}
+
+/// Covers a readout label in `rect` with a clickable area above the
+/// readout's `layer`, draws the arrow at its right, pointing down while
+/// `open`, and returns whether it was clicked.
+fn arrow_toggle(ctx: &egui::Context, id: &str, rect: Rect, open: bool, layer: LayerId) -> bool {
+    let toggle = egui::Area::new(Id::unique(id))
         .order(Order::Foreground)
-        .fixed_pos(toggle.min)
+        .fixed_pos(rect.min)
         .movable(false)
         .show(ctx, |ui| {
-            let (rect, response) = ui.allocate_exact_size(toggle.size(), Sense::click());
+            let (rect, response) = ui.allocate_exact_size(rect.size(), Sense::click());
             // A drawn triangle, since the text font has its own glyphs at
             // the icon font's caret code points.
             let center = pos2(rect.right() - READOUT_SIZE / 2.0, rect.center().y);
             let mark = Rect::from_center_size(center, vec2(7.0, 7.0));
-            let points = if breakdown {
+            let points = if open {
                 vec![mark.left_top(), mark.right_top(), mark.center_bottom()]
             } else {
                 vec![mark.left_top(), mark.right_center(), mark.left_bottom()]
@@ -1404,8 +1501,17 @@ fn readout(
                 .add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
             response.clicked()
         });
-    ctx.set_sublayer(readout.response.layer_id, toggle.response.layer_id);
+    ctx.set_sublayer(layer, toggle.response.layer_id);
     toggle.inner
+}
+
+/// What the readout says the volume or mute acts on.
+fn control_text(kind: ControlKind, forced: bool) -> String {
+    if forced {
+        format!("{} (forced)", kind.name())
+    } else {
+        kind.name().into()
+    }
 }
 
 /// A readout number with one decimal, or `-` while there is none.
@@ -1873,11 +1979,21 @@ mod tests {
     }
 
     #[test]
+    fn control_text_names_the_kind_and_marks_forcing() {
+        assert_eq!(control_text(ControlKind::System, false), "system");
+        assert_eq!(control_text(ControlKind::Hardware, false), "hardware");
+        assert_eq!(
+            control_text(ControlKind::Software, true),
+            "software (forced)"
+        );
+    }
+
+    #[test]
     fn portrait_panel_stays_above_the_mobile_bar() {
         let mut ui = test_ui();
         ui.shell = Shell::Mobile;
         let ctx = egui::Context::default();
-        let audio = Audio::new(0.0, true).unwrap();
+        let audio = Audio::new(0.0, true, false).unwrap();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 440.0));
         let bar = Rect::from_min_size(pos2(12.0, 370.0), vec2(90.0, 50.0));
         for _ in 0..2 {

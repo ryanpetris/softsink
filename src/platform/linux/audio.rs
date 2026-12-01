@@ -18,8 +18,11 @@ use pw::spa::sys as spa_sys;
 use pw::spa::utils::Id;
 use pw::types::ObjectType;
 
-use crate::audio::Balance;
+use crate::audio::{Balance, ControlKind};
 use crate::capture::Source;
+
+/// The kind of control `InputLevel` provides.
+pub const EXTERNAL_CONTROL: ControlKind = ControlKind::System;
 
 type InputResult = Result<(Device, Host, Option<InputLevel>), Box<dyn Error>>;
 

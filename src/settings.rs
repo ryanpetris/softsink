@@ -31,7 +31,9 @@ pub struct Settings {
     pub muted: bool,
     pub volume: f32,
     pub breakdown: bool,
+    pub audio_breakdown: bool,
     pub inhibit: bool,
+    pub force_software_volume: bool,
 }
 
 impl Default for Settings {
@@ -47,7 +49,9 @@ impl Default for Settings {
             muted: false,
             volume: 1.0,
             breakdown: false,
+            audio_breakdown: false,
             inhibit: true,
+            force_software_volume: false,
         }
     }
 }

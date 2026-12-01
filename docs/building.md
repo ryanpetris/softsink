@@ -165,7 +165,7 @@ Each `check-package-*` recipe installs or extracts the built artifact in a fresh
 
 ## Repository Layout
 
-- `src/`: Rust application source and WGSL shaders. Platform-specific code lives in `src/platform/linux/`, `src/platform/windows/`, `src/platform/macos/`, and `src/platform/android/`, and the userspace UVC driver used on Android is in `src/uvc/`.
+- `src/`: Rust application source and WGSL shaders. Platform-specific code lives in `src/platform/linux/`, `src/platform/windows/`, `src/platform/macos/`, and `src/platform/android/`. On Android, the userspace UVC driver is in `src/uvc/`, and USB Audio Class descriptor parsing and PCM conversion are in `src/uac.rs`.
 - `android/`: Android Gradle project, manifest, `SoftsinkActivity`, and `FrameProvider`.
 - `assets/`: Bundled Inter and Phosphor Icons fonts and their license texts.
 - `docs/`: Installation, usage, and build documentation.
