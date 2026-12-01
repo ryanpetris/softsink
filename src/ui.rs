@@ -939,7 +939,8 @@ impl Ui {
         let current = self.status.mode;
         for size in sizes(&self.status.modes) {
             let selected = current.is_some_and(|mode| [mode.width, mode.height] == size);
-            let button = Button::selectable(selected, format!("{}x{}", size[0], size[1]));
+            let button = Button::selectable(selected, format!("{}x{}", size[0], size[1]))
+                .right_text(SubMenuButton::arrow_atom(None));
             SubMenuButton::from_button(button).ui(ui, |ui| {
                 ui.push_id(egui::IdSalt::new(&self.status.device), |ui| {
                     self.mode_grid(ui, size, current);
