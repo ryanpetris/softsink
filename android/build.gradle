@@ -18,7 +18,6 @@ android {
     sourceSets.main {
         jniLibs.srcDir('build/native')
         assets.srcDir('build/assets')
-        res.srcDir('build/icon')
     }
 }
 
@@ -29,10 +28,4 @@ def nativeBuild = tasks.register('buildSoftsink', Exec) {
     commandLine 'python3', 'tools/package_android.py', 'native'
 }
 
-def launcherIcon = tasks.register('copyLauncherIcon', Copy) {
-    from '../packaging/icons/app-512.png'
-    into layout.buildDirectory.dir('icon/drawable-nodpi')
-    rename { 'softsink.png' }
-}
-
-tasks.named('preBuild').configure { dependsOn nativeBuild, launcherIcon }
+tasks.named('preBuild').configure { dependsOn nativeBuild }

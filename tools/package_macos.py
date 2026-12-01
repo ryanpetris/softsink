@@ -18,8 +18,8 @@ MACOS_TARGET = "aarch64-apple-darwin"
 
 
 def icns(png):
-    """Wrap a 512-pixel PNG in an Apple icon file. macOS scales it down for smaller sizes."""
-    entry = b"ic09" + struct.pack(">I", 8 + len(png)) + png
+    """Wrap a 1024-pixel PNG in an Apple icon file. macOS scales it down for smaller sizes."""
+    entry = b"ic10" + struct.pack(">I", 8 + len(png)) + png
     return b"icns" + struct.pack(">I", 8 + len(entry)) + entry
 
 
@@ -40,7 +40,7 @@ def package(binary, output):
         info["CFBundleShortVersionString"] = info["CFBundleVersion"] = release
         (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
         (app / "Contents/Resources/Softsink.icns").write_bytes(
-            icns(Path("packaging/icons/app-512.png").read_bytes()))
+            icns(Path("packaging/icons/app-macos-1024.png").read_bytes()))
         # Apple Silicon runs only signed code. An ad-hoc signature needs no
         # developer identity.
         subprocess.run(["codesign", "--force", "--sign", "-", app], check=True)

@@ -1,7 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.CAMERA"/>
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
-    <application android:label="Softsink" android:icon="@drawable/softsink"
+    <application android:label="Softsink" android:icon="@mipmap/ic_launcher"
         android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
         <activity android:name=".SoftsinkActivity" android:exported="true"
             android:launchMode="singleTask" android:process=":viewer"
