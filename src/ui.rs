@@ -36,6 +36,9 @@ const MENU_WIDTH: f32 = 140.0;
 const CELL_WIDTH: f32 = 60.0;
 const VOLUME_WIDTH: f32 = 96.0;
 const ICON_SIZE: f32 = 18.0;
+/// How far a touch can move, in points, and still count as a tap. A
+/// fingertip drifts further during a tap than egui's mouse default allows.
+const TAP_SLOP: f32 = 16.0;
 /// Font family of the icons. Icons stay out of the text families because the
 /// text font has glyphs of its own at some of the icon code points.
 const ICON_FONT: &str = "Phosphor";
@@ -1455,6 +1458,9 @@ pub fn theme(ctx: &egui::Context) {
         .families
         .insert(FontFamily::Name(ICON_FONT.into()), vec![ICON_FONT.into()]);
     ctx.set_fonts(fonts);
+    if platform::SHELL == Shell::Mobile {
+        ctx.options_mut(|options| options.input_options.max_click_dist = TAP_SLOP);
+    }
     ctx.all_styles_mut(|style| {
         style.visuals = egui::Visuals::dark();
         style.text_styles = [
