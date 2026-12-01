@@ -30,10 +30,14 @@ const SLIDE_SECONDS: f32 = 0.18;
 const HEADER_HEIGHT: f32 = 40.0;
 /// Width of the band along the window border that resizes the window, in points.
 const EDGE: f64 = 6.0;
+/// The side panel's narrowest width, in points. Sources with many pixel
+/// formats widen it to fit their mode tables.
 const PANEL_WIDTH: f32 = 300.0;
 const PANEL_MARGIN: f32 = 12.0;
+const PANEL_PADDING: f32 = 12.0;
 const MENU_WIDTH: f32 = 140.0;
 const CELL_WIDTH: f32 = 60.0;
+const CELL_SPACING: f32 = 4.0;
 const VOLUME_WIDTH: f32 = 96.0;
 const ICON_SIZE: f32 = 18.0;
 /// How far a touch can move, in points, and still count as a tap. A
@@ -662,7 +666,17 @@ impl Ui {
         bar: Option<Rect>,
     ) -> egui::Rect {
         let screen = ctx.content_rect();
-        let x = screen.right() - (PANEL_WIDTH + PANEL_MARGIN) * shown;
+        // The widest mode table sets the width, whichever frame sizes are
+        // open, so opening one never resizes the panel.
+        let columns = sizes(&self.status.modes)
+            .into_iter()
+            .map(|size| formats(&self.status.modes, size).len())
+            .max()
+            .unwrap_or(0) as f32;
+        let table = columns * CELL_WIDTH + (columns - 1.0).max(0.0) * CELL_SPACING;
+        let width =
+            PANEL_WIDTH.max(table + ctx.global_style().spacing.indent + 2.0 * PANEL_PADDING);
+        let x = screen.right() - (width + PANEL_MARGIN) * shown;
         // The panel stops above the bar wherever the two would overlap.
         let bottom = bar
             .filter(|bar| bar.right() > x && bar.left() < screen.right())
@@ -672,8 +686,8 @@ impl Ui {
             .fixed_pos(pos2(x, screen.top() + PANEL_MARGIN))
             .constrain(false)
             .show(ctx, |ui| {
-                overlay_frame().inner_margin(12).show(ui, |ui| {
-                    ui.set_width(PANEL_WIDTH - 24.0);
+                overlay_frame().inner_margin(PANEL_PADDING).show(ui, |ui| {
+                    ui.set_width(width - 2.0 * PANEL_PADDING);
                     ui.set_max_height((bottom - screen.top() - 2.0 * PANEL_MARGIN - 24.0).max(0.0));
                     // The panel shrinks as far as needed to stay clear of the bar.
                     egui::ScrollArea::vertical()
@@ -949,13 +963,12 @@ impl Ui {
             .copied()
             .filter(|mode| [mode.width, mode.height] == size)
             .collect();
-        let mut formats: Vec<_> = modes.iter().map(|mode| mode.pixel).collect();
-        formats.dedup();
+        let formats = formats(&modes, size);
         let mut rates: Vec<_> = modes.iter().map(|mode| rate(*mode)).collect();
         rates.sort_by(|a, b| b.total_cmp(a));
         rates.dedup();
         egui::Grid::new(("modes", size))
-            .spacing(vec2(4.0, 2.0))
+            .spacing(vec2(CELL_SPACING, 2.0))
             .show(ui, |ui| {
                 for format in &formats {
                     let label = egui::Label::new(RichText::new(format.name()).small().color(WEAK));
@@ -1144,6 +1157,22 @@ fn sizes(modes: &[Mode]) -> Vec<[u32; 2]> {
     sizes.sort_by_key(|&[width, height]| std::cmp::Reverse(u64::from(width) * u64::from(height)));
     sizes.dedup();
     sizes
+}
+
+/// The pixel formats of one frame size in the order the device lists them,
+/// one column each in its mode table. Devices can interleave formats, so
+/// repeats are dropped wherever they appear.
+fn formats(modes: &[Mode], size: [u32; 2]) -> Vec<crate::decode::PixelFormat> {
+    let mut formats = Vec::new();
+    for mode in modes
+        .iter()
+        .filter(|mode| [mode.width, mode.height] == size)
+    {
+        if !formats.contains(&mode.pixel) {
+            formats.push(mode.pixel);
+        }
+    }
+    formats
 }
 
 pub fn toggle_fullscreen(window: &Window) {
@@ -1936,6 +1965,29 @@ mod tests {
         assert!(ui.awake());
         ui.panel = false;
         assert!(!ui.awake());
+    }
+
+    #[test]
+    fn interleaved_formats_get_one_column_each() {
+        use crate::decode::PixelFormat::{Mjpeg, Nv12, Yuyv};
+        let mode = |pixel, width, denominator| Mode {
+            pixel,
+            width,
+            height: 100,
+            interval: ModeInterval {
+                numerator: 1,
+                denominator,
+            },
+        };
+        let modes = [
+            mode(Nv12, 100, 30),
+            mode(Mjpeg, 100, 30),
+            mode(Yuyv, 200, 30),
+            mode(Nv12, 100, 60),
+            mode(Mjpeg, 100, 60),
+        ];
+        assert_eq!(formats(&modes, [100, 100]), vec![Nv12, Mjpeg]);
+        assert_eq!(formats(&modes, [200, 100]), vec![Yuyv]);
     }
 
     #[test]
