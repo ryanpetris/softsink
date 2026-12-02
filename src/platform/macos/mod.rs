@@ -423,7 +423,7 @@ fn authorize(media: Option<&AVMediaType>, what: &str) -> io::Result<()> {
     let media = media.ok_or_else(|| io::Error::other("AVFoundation lacks a media type"))?;
     let granted = autoreleasepool(|_| {
         match unsafe { AVCaptureDevice::authorizationStatusForMediaType(media) } {
-            AVAuthorizationStatus::Authorized => true,
+            AVAuthorizationStatus::Authorized => Ok(true),
             AVAuthorizationStatus::NotDetermined => {
                 let (answer, granted) = mpsc::channel();
                 let handler = RcBlock::new(move |allowed: Bool| {
@@ -432,11 +432,14 @@ fn authorize(media: Option<&AVMediaType>, what: &str) -> io::Result<()> {
                 unsafe {
                     AVCaptureDevice::requestAccessForMediaType_completionHandler(media, &handler)
                 };
-                granted.recv().unwrap_or(false)
+                granted.recv().map_err(io::Error::other)
             }
-            _ => false,
+            AVAuthorizationStatus::Denied | AVAuthorizationStatus::Restricted => Ok(false),
+            _ => Err(io::Error::other(
+                "Unknown AVFoundation authorization status",
+            )),
         }
-    });
+    })?;
     if granted {
         Ok(())
     } else {

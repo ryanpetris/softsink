@@ -10,11 +10,11 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_av_foundation::{
-    AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDeviceFormat,
-    AVCaptureDeviceInput, AVCaptureDevicePosition, AVCaptureOutput, AVCaptureSession,
-    AVCaptureSessionErrorKey, AVCaptureSessionRuntimeErrorNotification, AVCaptureVideoDataOutput,
-    AVCaptureVideoDataOutputSampleBufferDelegate, AVError, AVFoundationErrorDomain,
-    AVMediaTypeVideo,
+    AVAuthorizationStatus, AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceDiscoverySession,
+    AVCaptureDeviceFormat, AVCaptureDeviceInput, AVCaptureDevicePosition, AVCaptureOutput,
+    AVCaptureSession, AVCaptureSessionErrorKey, AVCaptureSessionRuntimeErrorNotification,
+    AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate, AVError,
+    AVFoundationErrorDomain, AVMediaTypeVideo,
 };
 use objc2_core_foundation::{CFRetained, CFString, CFType, Type};
 use objc2_core_media::{
@@ -59,6 +59,17 @@ const UNCOMPRESSED: [u32; 4] = [
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
 ];
+
+pub fn camera_access_denied() -> bool {
+    autoreleasepool(|_| {
+        unsafe { AVMediaTypeVideo }.is_some_and(|media| {
+            matches!(
+                unsafe { AVCaptureDevice::authorizationStatusForMediaType(media) },
+                AVAuthorizationStatus::Denied | AVAuthorizationStatus::Restricted
+            )
+        })
+    })
+}
 
 pub fn devices() -> Vec<Source> {
     autoreleasepool(|_| {

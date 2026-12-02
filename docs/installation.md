@@ -73,7 +73,7 @@ The app is ad-hoc signed and not notarized, so macOS blocks the first launch. Af
 xattr -dr com.apple.quarantine /Applications/Softsink.app
 ```
 
-macOS asks for camera and microphone access on first use. If either permission is denied, there is no video or no audio; turn access back on under **System Settings > Privacy & Security > Camera** or **Microphone**.
+macOS asks for camera and microphone access on first use. If camera access is denied, the window shows **Camera Access Is Off**; if microphone access is denied, there is no audio. Turn access back on under **System Settings > Privacy & Security > Camera** or **Microphone**.
 
 ## Android
 

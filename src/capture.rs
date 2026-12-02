@@ -10,6 +10,8 @@ use winit::event_loop::EventLoopProxy;
 use crate::decode::{Color, Layout, PixelFormat, decode_jpeg};
 use crate::platform::{capture as platform_capture, monotonic_now};
 
+const DECODE_OUTAGE: Duration = Duration::from_secs(1);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mode {
     pub pixel: PixelFormat,
@@ -71,11 +73,68 @@ pub struct Status {
     pub device: Option<Source>,
     pub modes: Vec<Mode>,
     pub mode: Option<Mode>,
+    pub diagnostic: Option<Diagnostic>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Diagnostic {
+    #[cfg(target_os = "macos")]
+    CameraAccessOff,
+    CannotDecodeVideo,
+}
+
+impl Diagnostic {
+    pub fn message(self) -> &'static str {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::CameraAccessOff => "Camera Access Is Off",
+            Self::CannotDecodeVideo => "Cannot Decode Video",
+        }
+    }
 }
 
 impl Status {
     fn publish(&self, send: &dyn Fn(Event) -> bool) -> bool {
         send(Event::Status(self.clone()))
+    }
+
+    fn update_devices(&mut self, devices: Vec<Source>) {
+        self.devices = devices;
+        #[cfg(target_os = "macos")]
+        if platform_capture::camera_access_denied() {
+            self.camera_access_off();
+        } else if self.diagnostic == Some(Diagnostic::CameraAccessOff) {
+            self.diagnostic = None;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn camera_access_off(&mut self) {
+        self.devices.clear();
+        if self.diagnostic != Some(Diagnostic::CameraAccessOff) {
+            eprintln!(
+                "Camera access is off. Allow camera access in System Settings > Privacy & Security > Camera."
+            );
+            self.diagnostic = Some(Diagnostic::CameraAccessOff);
+        }
+    }
+
+    fn decode_failed(
+        &mut self,
+        first_error: &mut Option<(Duration, io::Error)>,
+        now: Duration,
+        error: io::Error,
+    ) -> bool {
+        if self.diagnostic == Some(Diagnostic::CannotDecodeVideo) {
+            return false;
+        }
+        let (since, error) = first_error.get_or_insert((now, error));
+        if now.saturating_sub(*since) < DECODE_OUTAGE {
+            return false;
+        }
+        eprintln!("Cannot decode MJPEG video: {error}");
+        self.diagnostic = Some(Diagnostic::CannotDecodeVideo);
+        true
     }
 }
 
@@ -193,6 +252,8 @@ impl ModeAttempts {
 
 enum Next {
     Device(Source),
+    #[cfg(target_os = "macos")]
+    CameraAccessOff,
     #[cfg(target_os = "android")]
     Suspend,
     Exit,
@@ -244,15 +305,13 @@ fn capture(
     if !await_resume(commands) {
         return;
     }
-    let mut status = Status {
-        devices: scan(),
-        ..Default::default()
-    };
-    let mut preferred = status
-        .devices
+    let devices = scan();
+    let mut preferred = devices
         .iter()
         .find(|source| Some(source.name.as_str()) == last_source)
         .cloned();
+    let mut status = Status::default();
+    status.update_devices(devices);
     let mut failed = Vec::new();
     // A picked mode that failed to start, kept out of the automatic choice
     // for its source until the user chooses again or the source fails
@@ -289,6 +348,9 @@ fn capture(
             if status.device.take().is_some() {
                 idle = None;
             }
+            if status.diagnostic == Some(Diagnostic::CannotDecodeVideo) {
+                status.diagnostic = None;
+            }
             let was_running = status.mode.take().is_some();
             if was_running {
                 let mut inbox = inbox.lock().unwrap();
@@ -302,6 +364,8 @@ fn capture(
                     failed.clear();
                     failed_mode = None;
                 }
+                #[cfg(target_os = "macos")]
+                Ok(Next::CameraAccessOff) => preferred = Some(source),
                 Ok(Next::Exit) => return,
                 #[cfg(target_os = "android")]
                 Ok(Next::Suspend) => {
@@ -309,12 +373,17 @@ fn capture(
                         return;
                     }
                     preferred = Some(source);
-                    status.devices = scan();
+                    status.update_devices(scan());
                     failed.clear();
                 }
                 Err(error) => {
+                    status.update_devices(scan());
+                    #[cfg(target_os = "macos")]
+                    if status.diagnostic == Some(Diagnostic::CameraAccessOff) {
+                        preferred = Some(source);
+                        continue;
+                    }
                     eprintln!("Capture failed for {}: {error}", source.name);
-                    status.devices = scan();
                     if was_running {
                         // An unplugged source starts over with every mode.
                         if !status.devices.contains(&source) {
@@ -366,14 +435,14 @@ fn capture(
                 if !active && !await_resume(commands) {
                     return;
                 }
-                status.devices = scan();
+                status.update_devices(scan());
             }
-            Ok(Command::Sources(sources)) => status.devices = sources,
+            Ok(Command::Sources(sources)) => status.update_devices(sources),
             Ok(Command::Device(source)) => preferred = Some(source),
             Ok(Command::Mode(source, mode)) => {
                 picked.insert(source.name, mode);
             }
-            Err(RecvTimeoutError::Timeout) => status.devices = scan(),
+            Err(RecvTimeoutError::Timeout) => status.update_devices(scan()),
             Err(RecvTimeoutError::Disconnected) => return,
         };
     }
@@ -402,9 +471,14 @@ fn poll_commands(
                     return Some(Next::Device(source));
                 }
             }
-            Ok(Command::Sources(sources)) if sources != status.devices => {
-                status.devices = sources;
-                if status.device.is_some() && !status.publish(send) {
+            Ok(Command::Sources(sources)) => {
+                let changed = sources != status.devices;
+                status.update_devices(sources);
+                #[cfg(target_os = "macos")]
+                if status.diagnostic == Some(Diagnostic::CameraAccessOff) {
+                    return Some(Next::CameraAccessOff);
+                }
+                if changed && status.device.is_some() && !status.publish(send) {
                     return Some(Next::Exit);
                 }
             }
@@ -428,7 +502,13 @@ fn stream(
     if !crate::platform::foreground() {
         return Ok(Next::Suspend);
     }
-    let device = platform_capture::open(source)?;
+    let device = platform_capture::open(source);
+    #[cfg(target_os = "macos")]
+    if matches!(&device, Err(error) if error.kind() == io::ErrorKind::PermissionDenied) {
+        status.camera_access_off();
+        return Ok(Next::CameraAccessOff);
+    }
+    let device = device?;
     status.modes = device.modes()?;
     let saved = picked.get(&source.name).copied();
     let requested = attempts
@@ -456,6 +536,7 @@ fn stream(
         }
         let mut jpeg = Vec::new();
         let mut bytes = Vec::new();
+        let mut first_error = None;
         loop {
             if let Some(next) = poll_commands(commands, source, status, picked, send) {
                 return Ok(next);
@@ -481,10 +562,23 @@ fn stream(
             };
 
             let layout = match &mut decoder {
-                Some(decoder) => decode_jpeg(decoder, &jpeg, &mut bytes, mode.width, mode.height),
+                Some(decoder) => {
+                    match decode_jpeg(decoder, &jpeg, &mut bytes, mode.width, mode.height) {
+                        Ok(layout) => Some(layout),
+                        Err(error) => {
+                            if status.decode_failed(&mut first_error, dequeued, error)
+                                && !status.publish(send)
+                            {
+                                return Ok(Next::Exit);
+                            }
+                            continue;
+                        }
+                    }
+                }
                 None => raw_layout,
             };
             let Some(layout) = layout else { continue };
+            first_error = None;
             let frame = Frame {
                 mode,
                 layout,
@@ -494,7 +588,7 @@ fn stream(
                 dequeued,
                 ready: monotonic_now(),
             };
-            if status.mode.is_none() {
+            if status.diagnostic.take().is_some() || status.mode.is_none() {
                 status.mode = Some(mode);
                 if !status.publish(send) {
                     return Ok(Next::Exit);
@@ -553,6 +647,27 @@ mod tests {
         #[cfg(target_os = "android")]
         sender.send(Command::Active(true)).unwrap();
         (sender, receiver)
+    }
+
+    #[test]
+    fn decode_diagnostic_reports_the_first_error_once_after_sustained_failures() {
+        let mut status = Status::default();
+        let mut first_error = None;
+        assert!(!status.decode_failed(&mut first_error, Duration::ZERO, io::Error::other("first")));
+        assert!(!status.decode_failed(
+            &mut first_error,
+            DECODE_OUTAGE / 2,
+            io::Error::other("another"),
+        ));
+        assert_eq!(status.diagnostic, None);
+        assert!(status.decode_failed(&mut first_error, DECODE_OUTAGE, io::Error::other("another")));
+        assert_eq!(status.diagnostic, Some(Diagnostic::CannotDecodeVideo));
+        assert_eq!(first_error.as_ref().unwrap().1.to_string(), "first");
+        assert!(!status.decode_failed(
+            &mut first_error,
+            DECODE_OUTAGE * 2,
+            io::Error::other("another"),
+        ));
     }
 
     #[test]

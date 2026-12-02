@@ -1,3 +1,5 @@
+use std::io;
+
 use turbojpeg::{Decompressor, Subsamp, YuvImage, yuv_pixels_len};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -118,14 +120,19 @@ pub fn decode_jpeg(
     bytes: &mut Vec<u8>,
     width: u32,
     height: u32,
-) -> Option<Layout> {
-    let header = decoder.read_header(jpeg).ok()?;
-    if header.subsamp == Subsamp::Gray
-        || (header.width, header.height) != (width as usize, height as usize)
-    {
-        return None;
+) -> io::Result<Layout> {
+    let header = decoder.read_header(jpeg).map_err(io::Error::other)?;
+    if header.subsamp == Subsamp::Gray {
+        return Err(io::Error::other("MJPEG frame has no chroma planes"));
     }
-    let len = yuv_pixels_len(header.width, 4, header.height, header.subsamp).ok()?;
+    if (header.width, header.height) != (width as usize, height as usize) {
+        return Err(io::Error::other(format!(
+            "MJPEG frame is {}x{}, expected {width}x{height}",
+            header.width, header.height
+        )));
+    }
+    let len =
+        yuv_pixels_len(header.width, 4, header.height, header.subsamp).map_err(io::Error::other)?;
     bytes.resize(len, 0);
     let image = YuvImage {
         pixels: bytes.as_mut_slice(),
@@ -152,9 +159,41 @@ pub fn decode_jpeg(
         offset: u.offset + image.uv_width() * image.uv_height(),
         ..u
     };
-    decoder.decompress_to_yuv(jpeg, image).ok()?;
-    Some(Layout {
+    decoder
+        .decompress_to_yuv(jpeg, image)
+        .map_err(io::Error::other)?;
+    Ok(Layout {
         kind: LayoutKind::Planar,
         planes: [Some(y), Some(u), Some(v)],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_jpeg_keeps_the_decoder_error_and_the_next_frame_decodes() {
+        let jpeg = turbojpeg::compress(
+            turbojpeg::Image {
+                pixels: &[128; 16 * 16 * 3][..],
+                width: 16,
+                height: 16,
+                pitch: 16 * 3,
+                format: turbojpeg::PixelFormat::RGB,
+            },
+            90,
+            Subsamp::Sub2x2,
+        )
+        .unwrap();
+        let mut decoder = Decompressor::new().unwrap();
+        let mut bytes = Vec::new();
+        let truncated = &jpeg[..jpeg.len() - 2];
+        assert!(decoder.read_header(truncated).is_ok());
+        let Err(error) = decode_jpeg(&mut decoder, truncated, &mut bytes, 16, 16) else {
+            panic!("JPEG without its end marker decoded successfully");
+        };
+        assert!(error.get_ref().unwrap().is::<turbojpeg::Error>());
+        assert!(decode_jpeg(&mut decoder, &jpeg, &mut bytes, 16, 16).is_ok());
+    }
 }

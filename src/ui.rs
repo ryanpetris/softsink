@@ -118,7 +118,8 @@ pub struct Ui {
     status: Status,
     last_device: Option<Source>,
     last_mode: Option<Mode>,
-    no_signal: bool,
+    /// What the window says in place of working video.
+    status_message: Option<&'static str>,
     window_size: Option<[u32; 2]>,
     pub settings: Settings,
     pub view: View,
@@ -187,7 +188,7 @@ impl Ui {
             status: Status::default(),
             last_device: None,
             last_mode: None,
-            no_signal: false,
+            status_message: None,
             window_size: None,
             settings,
             view: View::default(),
@@ -255,7 +256,10 @@ impl Ui {
         if device_changed || mode_changed {
             self.view = View::default();
         }
-        self.no_signal = status.device.is_none();
+        self.status_message = status
+            .diagnostic
+            .map(|reason| reason.message())
+            .or_else(|| status.device.is_none().then_some("No Signal"));
         self.status = status;
     }
 
@@ -343,7 +347,7 @@ impl Ui {
     /// Whether the next frame draws any interface.
     pub fn visible(&self, window: &Window) -> bool {
         !self.immersive(window.fullscreen().is_some())
-            || self.no_signal
+            || self.status_message.is_some()
             || self.settings.stats_visible
             || self.shown > 0.0
             || self.awake()
@@ -604,14 +608,16 @@ impl Ui {
             ctx.animate_bool_with_time(Id::unique("panel"), false, 0.0);
             self.header(ui, window, audio, mode.is_some(), geometry);
         }
-        if self.no_signal {
-            ui.painter().text(
-                rect.center() + vec2(0.0, top / 2.0),
-                Align2::CENTER_CENTER,
-                "No Signal",
-                FontId::proportional(18.0),
-                TEXT,
-            );
+        if let Some(message) = self.status_message {
+            let painter = ui.painter();
+            let galley = painter.layout_no_wrap(message.into(), FontId::proportional(18.0), TEXT);
+            let center = rect.center() + vec2(0.0, top / 2.0);
+            let text = Rect::from_center_size(center, galley.size());
+            // The last good frame can stay on screen behind the message.
+            if mode.is_some() {
+                painter.rect_filled(text.expand2(vec2(14.0, 10.0)), 12, SURFACE);
+            }
+            painter.galley(text.min, galley, TEXT);
         } else if self.settings.stats_visible
             && let Some(mode) = mode
             && let Some(toggled) =
@@ -2943,6 +2949,54 @@ mod tests {
                 "{tabs} tabs"
             );
         }
+    }
+
+    fn ui_with_sources() -> (Ui, mpsc::Receiver<Command>) {
+        let (commands, sent) = mpsc::channel();
+        let mut ui = Ui::new(
+            commands,
+            mpsc::sync_channel(1).0,
+            Settings::default(),
+            mpsc::channel().0,
+            mpsc::channel().0,
+        );
+        let devices = ["First", "Second"].map(|name| Source {
+            id: name.into(),
+            name: name.into(),
+        });
+        let modes = [60, 30].map(|denominator| Mode {
+            pixel: crate::decode::PixelFormat::Mjpeg,
+            width: 1920,
+            height: 1080,
+            interval: ModeInterval {
+                numerator: 1,
+                denominator,
+            },
+        });
+        ui.set_status(Status {
+            device: Some(devices[0].clone()),
+            devices: devices.into(),
+            mode: Some(modes[0]),
+            modes: modes.into(),
+            ..Default::default()
+        });
+        (ui, sent)
+    }
+
+    #[test]
+    fn a_diagnostic_shows_until_video_recovers() {
+        let (mut ui, _) = ui_with_sources();
+        let good = ui.status.clone();
+        assert_eq!(ui.status_message, None);
+        ui.set_status(Status {
+            diagnostic: Some(crate::capture::Diagnostic::CannotDecodeVideo),
+            ..good.clone()
+        });
+        assert_eq!(ui.status_message, Some("Cannot Decode Video"));
+        ui.set_status(good);
+        assert_eq!(ui.status_message, None);
+        ui.set_status(Status::default());
+        assert_eq!(ui.status_message, Some("No Signal"));
     }
 
     #[test]

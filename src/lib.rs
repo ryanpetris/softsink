@@ -320,9 +320,7 @@ impl ApplicationHandler<Event> for App {
                     renderer.clear_video();
                 }
                 ui.set_status(status);
-                if let Some(renderer) = renderer
-                    && !renderer.live()
-                {
+                if let Some(renderer) = renderer {
                     renderer.window.request_redraw();
                 }
             }
