@@ -184,7 +184,7 @@ jobs:
       SOFTSINK_VERSION: ${{ needs.validate.outputs.version }}
       SOURCE_DATE_EPOCH: ${{ needs.validate.outputs.epoch }}
       RUSTUP_TOOLCHAIN: 1.99.1
-      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      MACOSX_DEPLOYMENT_TARGET: '14.2'
     steps:
       - uses: actions/checkout@v7
         with:

@@ -56,12 +56,8 @@ const UNCOMPRESSED: [u32; 4] = [
 
 pub fn devices() -> Vec<Source> {
     autoreleasepool(|_| {
-        // AVCaptureDeviceTypeExternal, which replaces this type, needs macOS
-        // 14.
-        #[allow(deprecated)]
-        let kinds = NSArray::from_slice(&[unsafe {
-            objc2_av_foundation::AVCaptureDeviceTypeExternalUnknown
-        }]);
+        let kinds =
+            NSArray::from_slice(&[unsafe { objc2_av_foundation::AVCaptureDeviceTypeExternal }]);
         let discovery = unsafe {
             AVCaptureDeviceDiscoverySession::discoverySessionWithDeviceTypes_mediaType_position(
                 &kinds,

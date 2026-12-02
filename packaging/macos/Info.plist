@@ -19,7 +19,7 @@
 	<key>CFBundleVersion</key>
 	<string>0.0.0</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>13.0</string>
+	<string>14.2</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Softsink shows the video from your capture card.</string>
 	<key>NSHighResolutionCapable</key>

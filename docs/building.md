@@ -66,7 +66,7 @@ Build on macOS. Prerequisites:
 Build the release executable, package it into `build/release/softsink-<version>-macos-arm64.zip`, and check the archive:
 
 ```sh
-MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --locked --release --target aarch64-apple-darwin
+MACOSX_DEPLOYMENT_TARGET=14.2 cargo build --locked --release --target aarch64-apple-darwin
 python3 tools/package_macos.py target/aarch64-apple-darwin/release/softsink build/release
 python3 tools/check_release_archive.py "build/release/softsink-${SOFTSINK_VERSION:-0.0.0}-macos-arm64.zip" "${SOFTSINK_VERSION:-0.0.0}"
 ```

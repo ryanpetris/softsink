@@ -6,7 +6,7 @@ Supported platforms:
 
 - **Linux**: x86-64.
 - **Windows**: Windows 10 and 11 on x86-64.
-- **macOS**: macOS 13 or newer on Apple Silicon.
+- **macOS**: macOS 14.2 or newer on Apple Silicon.
 - **Android**: Android 10 or newer on arm64 phones and tablets with USB host (OTG) support.
 
 ## Linux

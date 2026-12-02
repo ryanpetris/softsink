@@ -37,6 +37,11 @@ def package(binary, output):
         shutil.copyfile(binary, executable)
         executable.chmod(0o755)
         info = plistlib.loads(Path("packaging/macos/Info.plist").read_bytes())
+        minimum = info["LSMinimumSystemVersion"]
+        headers = subprocess.check_output(["otool", "-arch", "arm64", "-l", executable], text=True)
+        targets = [line.split()[-1] for line in headers.splitlines() if line.lstrip().startswith("minos ")]
+        if targets not in ([minimum], [minimum + ".0"]):
+            raise ValueError(f"Expected macOS deployment target {minimum}, found {targets}")
         info["CFBundleShortVersionString"] = info["CFBundleVersion"] = release
         (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
         (app / "Contents/Resources/Softsink.icns").write_bytes(
