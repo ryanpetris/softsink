@@ -1,5 +1,4 @@
 use crate::uvc::{Endpoint, MAX_ISO_PACKETS, QueueSize, configuration};
-use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 use std::time::{Duration, Instant};
 
@@ -317,8 +316,8 @@ impl CaptureHealth {
     }
 }
 
-pub struct Function<'a> {
-    pub control: Control<'a>,
+pub struct Function {
+    pub control: Control,
     pub formats: Vec<Format>,
 }
 
@@ -332,10 +331,10 @@ pub fn audio_interfaces(bytes: &[u8], active_config: u8) -> Vec<(u8, bool)> {
     interfaces
 }
 
-pub struct Control<'a> {
+pub struct Control {
     pub interface: u8,
     pub version: Version,
-    descriptors: Vec<&'a [u8]>,
+    descriptors: Vec<Vec<u8>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -352,15 +351,15 @@ pub enum Clock<'a> {
     Multiplier(u8),
 }
 
-impl<'a> Control<'a> {
-    fn entity(&self, id: u8) -> Option<&'a [u8]> {
+impl Control {
+    fn entity(&self, id: u8) -> Option<&[u8]> {
         self.descriptors
             .iter()
-            .copied()
+            .map(Vec::as_slice)
             .find(|desc| desc.first().is_some_and(|&len| len >= 4) && desc[2] != 1 && desc[3] == id)
     }
 
-    fn terminal(&self, id: u8) -> Option<&'a [u8]> {
+    fn terminal(&self, id: u8) -> Option<&[u8]> {
         let desc = self.entity(id)?;
         // An IN stream carries the output terminal's USB streaming signal.
         (desc.len() >= 9 && desc[2] == 3 && desc[4..6] == [1, 1]).then_some(desc)
@@ -370,49 +369,79 @@ impl<'a> Control<'a> {
         (self.version == Version::Two).then_some(*self.terminal(id)?.get(8)?)
     }
 
-    pub fn clock(&self, id: u8) -> Option<Clock<'a>> {
+    pub fn clock(&self, id: u8) -> Option<Clock<'_>> {
         let desc = self.entity(id)?;
         match desc[2] {
             0x0a if desc.len() >= 8 && desc[5] & 1 != 0 => Some(Clock::Source {
                 writable: desc[5] & 3 == 3,
             }),
-            0x0b if desc.len() >= 7 => {
-                Some(Clock::Selector(desc.get(5..5 + usize::from(desc[4]))?))
-            }
+            0x0b => Some(Clock::Selector(selector_inputs(desc, Version::Two)?)),
             0x0c if desc.len() >= 7 => Some(Clock::Multiplier(desc[4])),
             _ => None,
         }
     }
 
-    pub fn features(&self, terminal: u8) -> Vec<Feature> {
-        let mut features = Vec::new();
-        let mut pending = VecDeque::from([terminal]);
-        let mut visited = [false; 256];
-        while let Some(id) = pending.pop_front() {
-            if std::mem::replace(&mut visited[usize::from(id)], true) {
-                continue;
-            }
-            let Some(desc) = self.entity(id) else {
-                continue;
-            };
-            if desc[2] == 6
-                && let Some(channels) = feature_channels(desc, self.version)
-            {
-                features.push(Feature { unit: id, channels });
-            }
-            let sources = match (self.version, desc[2]) {
-                (_, 3) => desc.get(7..8),
-                (_, 4 | 5) => pins(desc, 4),
-                (_, 6) => desc.get(4..5),
-                (Version::One, 7 | 8) | (Version::Two, 8 | 9) => pins(desc, 6),
-                (Version::Two, 7) => desc.get(6..7),
-                (Version::Two, 0x0d) => desc.get(4..5),
-                _ => None,
-            };
-            pending.extend(sources.unwrap_or_default());
-        }
-        features
+    pub fn has_features(&self) -> bool {
+        self.descriptors.iter().any(|desc| desc.get(2) == Some(&6))
     }
+
+    pub fn features(
+        &self,
+        terminal: u8,
+        mut read_pin: impl FnMut(u8) -> io::Result<u8>,
+    ) -> impl Iterator<Item = Feature> {
+        let mut next = Some(terminal);
+        let mut visited = [false; 256];
+        std::iter::from_fn(move || {
+            loop {
+                let id = next.take()?;
+                if std::mem::replace(&mut visited[usize::from(id)], true) {
+                    return None;
+                }
+                let desc = self.entity(id)?;
+                let sources = match (self.version, desc[2]) {
+                    (_, 3) => desc.get(7..8),
+                    (_, 4) => pins(desc, 4),
+                    (_, 5) => selector_inputs(desc, self.version),
+                    (_, 6) => desc.get(4..5),
+                    (Version::One, 7 | 8) | (Version::Two, 8 | 9) => pins(desc, 6),
+                    (Version::Two, 7) => desc.get(6..7),
+                    (Version::Two, 0x0d) => desc.get(4..5),
+                    _ => None,
+                };
+                next = match sources? {
+                    [source] => Some(*source),
+                    inputs if desc[2] == 5 => selected_source(inputs, || read_pin(id)).ok(),
+                    // A branch-specific gain or mute cannot control the whole mix.
+                    _ => None,
+                };
+                if desc[2] == 6
+                    && let Some(channels) = feature_channels(desc, self.version)
+                {
+                    return Some(Feature { unit: id, channels });
+                }
+            }
+        })
+    }
+}
+
+pub fn selected_source(inputs: &[u8], read_pin: impl FnOnce() -> io::Result<u8>) -> io::Result<u8> {
+    let invalid = || io::Error::new(ErrorKind::Unsupported, "Invalid USB audio selector pin");
+    match inputs {
+        [] => Err(invalid()),
+        [source] => Ok(*source),
+        _ => {
+            let pin = read_pin()?;
+            let index = pin.checked_sub(1).ok_or_else(invalid)?;
+            inputs.get(usize::from(index)).copied().ok_or_else(invalid)
+        }
+    }
+}
+
+fn selector_inputs(desc: &[u8], version: Version) -> Option<&[u8]> {
+    // The string index and UAC2 control bitmap follow the source IDs.
+    let trailing = if version == Version::One { 1 } else { 2 };
+    pins(desc.get(..desc.len().checked_sub(trailing)?)?, 4)
 }
 
 fn pins(desc: &[u8], offset: usize) -> Option<&[u8]> {
@@ -451,7 +480,7 @@ struct Interface<'a> {
     descriptors: Vec<&'a [u8]>,
 }
 
-pub fn parse(bytes: &[u8], active_config: u8, microframes: bool) -> Vec<Function<'_>> {
+pub fn parse(bytes: &[u8], active_config: u8, microframes: bool) -> Vec<Function> {
     let mut interfaces: Vec<Interface<'_>> = Vec::new();
     let mut associations = Vec::new();
     for desc in configuration(bytes, active_config) {
@@ -504,7 +533,7 @@ pub fn parse(bytes: &[u8], active_config: u8, microframes: bool) -> Vec<Function
             },
         }
     };
-    let mut functions: Vec<Function<'_>> = Vec::new();
+    let mut functions: Vec<Function> = Vec::new();
     for (index, interface) in interfaces
         .iter()
         .enumerate()
@@ -540,6 +569,7 @@ pub fn parse(bytes: &[u8], active_config: u8, microframes: bool) -> Vec<Function
                 .iter()
                 .copied()
                 .filter(|d| d[1] == 0x24)
+                .map(<[u8]>::to_vec)
                 .collect(),
         };
         if control.terminal(format.terminal).is_some() {
@@ -741,7 +771,10 @@ mod tests {
         assert_eq!(stream.control.version, Version::One);
         assert_eq!(audio_interfaces(&descriptors, 2), [(3, true), (5, false)]);
         assert_eq!(
-            stream.control.features(3),
+            stream
+                .control
+                .features(3, |_| unreachable!())
+                .collect::<Vec<_>>(),
             [Feature {
                 unit: 2,
                 channels: vec![1, 2, 2]
@@ -863,7 +896,13 @@ mod tests {
                 stream.control.clock(10),
                 Some(Clock::Source { writable: true })
             );
-            assert!(stream.control.features(3).is_empty());
+            assert!(
+                stream
+                    .control
+                    .features(3, |_| unreachable!())
+                    .next()
+                    .is_none()
+            );
             let format = &stream.formats[0];
             assert_eq!(format.endpoint.interface, 5);
             assert_eq!(
@@ -873,6 +912,57 @@ mod tests {
             assert_eq!(format.endpoint.capacity, 1024);
             assert!(format.rates.is_empty());
         }
+    }
+
+    #[test]
+    fn capture_features_follow_the_live_input() {
+        let mut ac = Control {
+            interface: 0,
+            version: Version::One,
+            descriptors: vec![
+                vec![9, 0x24, 3, 9, 1, 1, 0, 8, 0],
+                vec![8, 0x24, 6, 8, 7, 1, 1, 0],
+                vec![8, 0x24, 5, 7, 2, 5, 6, 0],
+                vec![8, 0x24, 6, 5, 1, 1, 2, 0],
+                vec![8, 0x24, 6, 6, 2, 1, 2, 0],
+            ],
+        };
+        assert!(ac.has_features());
+        let units = |ac: &Control, pin: Option<u8>| {
+            ac.features(9, |selector| {
+                assert_eq!(selector, 7);
+                pin.ok_or_else(|| io::Error::from(ErrorKind::Unsupported))
+            })
+            .map(|feature| feature.unit)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(units(&ac, Some(2)), [8, 6]);
+        assert_eq!(units(&ac, Some(1)), [8, 5]);
+        for unknown in [None, Some(0), Some(3)] {
+            assert_eq!(units(&ac, unknown), [8]);
+        }
+        ac.descriptors[2][2] = 4; // Both inputs feed a mixer.
+        assert_eq!(
+            ac.features(9, |_| unreachable!())
+                .map(|f| f.unit)
+                .collect::<Vec<_>>(),
+            [8]
+        );
+        ac.descriptors[0][7] = 7;
+        assert!(ac.features(9, |_| unreachable!()).next().is_none());
+    }
+
+    #[test]
+    fn clock_selector_queries_only_multiple_pins() {
+        assert_eq!(
+            selected_source(&[17], || panic!("single clock queried")).unwrap(),
+            17
+        );
+        assert_eq!(selected_source(&[17, 23], || Ok(2)).unwrap(), 23);
+        for pin in [0, 3] {
+            assert!(selected_source(&[17, 23], || Ok(pin)).is_err());
+        }
+        assert!(selected_source(&[], || unreachable!()).is_err());
     }
 
     fn format(channels: u8, bits: u8, sample_bytes: u8, capacity: usize, rate: u32) -> Format {

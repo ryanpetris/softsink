@@ -3,10 +3,12 @@ use crate::audio::{Balance, CaptureWriter, ControlKind};
 use crate::capture::Source;
 use crate::uac::{self, CaptureHealth, Clock, Format, RateRange, Version, VolumeRange};
 use crate::uvc::QueueSize;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::File;
 use std::io;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
@@ -64,7 +66,7 @@ struct Control {
 }
 
 impl Control {
-    fn entity(ac: &uac::Control<'_>, entity: u8, channel: u8) -> Self {
+    fn entity(ac: &uac::Control, entity: u8, channel: u8) -> Self {
         Self {
             version: ac.version,
             index: u16::from_be_bytes([entity, ac.interface]),
@@ -130,6 +132,11 @@ impl Control {
         Ok(())
     }
 
+    fn selected_pin(self, file: &File) -> io::Result<u8> {
+        let selector = u8::from(self.version == Version::Two);
+        self.get(file, selector).map(|[pin]| pin)
+    }
+
     fn frequency(self, file: &File) -> io::Result<u32> {
         match self.version {
             Version::One => self
@@ -177,7 +184,7 @@ struct ClockRates {
 }
 
 impl ClockRates {
-    fn read(file: &File, ac: &uac::Control<'_>, terminal: u8) -> io::Result<Self> {
+    fn read(file: &File, ac: &uac::Control, terminal: u8) -> io::Result<Self> {
         let invalid = || unsupported("Invalid USB audio clock");
         let mut id = ac.terminal_clock(terminal).ok_or_else(invalid)?;
         let (mut numerator, mut denominator) = (1u32, 1u32);
@@ -189,10 +196,7 @@ impl ClockRates {
             let control = Control::entity(ac, id, 0);
             match ac.clock(id).ok_or_else(invalid)? {
                 Clock::Selector(inputs) => {
-                    let [pin] = control.get(file, 1)?;
-                    id = *inputs
-                        .get(usize::from(pin.checked_sub(1).ok_or_else(invalid)?))
-                        .ok_or_else(invalid)?;
+                    id = uac::selected_source(inputs, || control.selected_pin(file))?;
                 }
                 Clock::Multiplier(source) => {
                     let num = u16::from_le_bytes(control.get(file, 1)?);
@@ -377,8 +381,9 @@ impl Device {
                 .and_then(Option::as_ref);
             match configure(&interfaces.file, format, selected, clock, microframes) {
                 Ok(rate) => {
+                    let mut function = functions.swap_remove(group);
                     let format = function.formats.swap_remove(index);
-                    let level = InputLevel::open(interfaces, &function.control, format.terminal);
+                    let level = InputLevel::open(interfaces, function.control, format.terminal);
                     let input = Input {
                         interfaces: Some(Arc::clone(interfaces)),
                         size: format.queue_size(microframes),
@@ -629,61 +634,87 @@ impl Volume {
     }
 }
 
-pub struct InputLevel {
-    interfaces: Weak<usbfs::Interfaces>,
+struct VolumeChannels {
     volumes: Vec<Volume>,
-    mutes: Vec<Control>,
     balance: Balance,
 }
 
-impl InputLevel {
-    fn open(
-        interfaces: &Arc<usbfs::Interfaces>,
-        ac: &uac::Control<'_>,
-        terminal: u8,
-    ) -> Option<Self> {
-        let file = &interfaces.file;
-        let features = ac.features(terminal);
-        let mut volumes = Vec::new();
-        let mut mutes = Vec::new();
-        for feature in &features {
-            if volumes.is_empty() {
-                volumes = feature_controls(feature, ac, VOLUME)
-                    .map(|control| Volume::open(file, control))
-                    .collect::<Option<Vec<_>>>()
-                    .unwrap_or_default();
-            }
-            if mutes.is_empty() {
-                mutes = feature_controls(feature, ac, MUTE).collect();
-            }
-        }
-        (!volumes.is_empty() || !mutes.is_empty()).then(|| Self {
-            interfaces: Arc::downgrade(interfaces),
+impl VolumeChannels {
+    fn open(file: &File, controls: impl Iterator<Item = Control>) -> Option<Self> {
+        let volumes: Vec<_> = controls
+            .map(|control| Volume::open(file, control))
+            .collect::<Option<_>>()?;
+        (!volumes.is_empty()).then(|| Self {
             volumes,
-            mutes,
             balance: Balance::default(),
         })
     }
 
     fn levels(&self, file: &File) -> Option<Vec<f32>> {
-        if self.volumes.is_empty() {
-            return None;
-        }
         self.volumes.iter().map(|volume| volume.get(file)).collect()
+    }
+}
+
+pub struct InputLevel {
+    interfaces: Weak<usbfs::Interfaces>,
+    ac: uac::Control,
+    terminal: u8,
+    volumes: RefCell<HashMap<u8, Option<Rc<VolumeChannels>>>>,
+}
+
+impl InputLevel {
+    fn open(interfaces: &Arc<usbfs::Interfaces>, ac: uac::Control, terminal: u8) -> Option<Self> {
+        ac.has_features().then(|| Self {
+            interfaces: Arc::downgrade(interfaces),
+            ac,
+            terminal,
+            volumes: RefCell::default(),
+        })
+    }
+
+    fn features(&self, file: &File) -> impl Iterator<Item = uac::Feature> {
+        self.ac.features(self.terminal, |id| {
+            Control::entity(&self.ac, id, 0).selected_pin(file)
+        })
+    }
+
+    fn on_path(&self, file: &File, control: Control) -> bool {
+        let [unit, _] = control.index.to_be_bytes();
+        self.features(file).any(|feature| feature.unit == unit)
+    }
+
+    fn volumes(&self, file: &File) -> Option<Rc<VolumeChannels>> {
+        self.features(file).find_map(|feature| {
+            self.volumes
+                .borrow_mut()
+                .entry(feature.unit)
+                .or_insert_with(|| {
+                    VolumeChannels::open(file, feature_controls(&feature, &self.ac, VOLUME))
+                        .map(Rc::new)
+                })
+                .clone()
+        })
+    }
+
+    fn mutes(&self, file: &File) -> Option<Vec<Control>> {
+        self.features(file).find_map(|feature| {
+            let mutes: Vec<_> = feature_controls(&feature, &self.ac, MUTE).collect();
+            (!mutes.is_empty()).then_some(mutes)
+        })
     }
 
     pub fn volume(&self) -> Option<f32> {
         let interfaces = self.interfaces.upgrade()?;
-        self.levels(&interfaces.file)?.into_iter().reduce(f32::max)
+        self.volumes(&interfaces.file)?
+            .levels(&interfaces.file)?
+            .into_iter()
+            .reduce(f32::max)
     }
 
     pub fn muted(&self) -> Option<bool> {
         let interfaces = self.interfaces.upgrade()?;
-        if self.mutes.is_empty() {
-            return None;
-        }
         let mut all_muted = true;
-        for &control in &self.mutes {
+        for control in self.mutes(&interfaces.file)? {
             let [muted] = control.get(&interfaces.file, MUTE).ok()?;
             all_muted &= muted != 0;
         }
@@ -692,20 +723,25 @@ impl InputLevel {
 
     pub fn set_volume(&self, target: f32, active: impl Fn() -> bool) -> Option<f32> {
         let interfaces = self.interfaces.upgrade()?;
-        let levels = self.levels(&interfaces.file)?;
-        let scaled = self.balance.scale(&levels, target);
+        let channels = self.volumes(&interfaces.file)?;
+        let levels = channels.levels(&interfaces.file)?;
+        let scaled = channels.balance.scale(&levels, target);
         let mut loudest = Some(0.0_f32);
-        for (volume, slider) in self.volumes.iter().zip(scaled) {
-            let applied = volume.set(&interfaces.file, slider, &active);
+        for (volume, slider) in channels.volumes.iter().zip(scaled) {
+            let applied = volume.set(&interfaces.file, slider, || {
+                self.on_path(&interfaces.file, volume.control) && active()
+            });
             loudest = loudest.zip(applied).map(|(a, b)| a.max(b));
         }
         loudest
     }
 
     pub fn set_muted(&self, muted: bool, active: impl Fn() -> bool) {
-        if let Some(interfaces) = self.interfaces.upgrade() {
-            for &control in &self.mutes {
-                if !active() {
+        if let Some(interfaces) = self.interfaces.upgrade()
+            && let Some(mutes) = self.mutes(&interfaces.file)
+        {
+            for control in mutes {
+                if !self.on_path(&interfaces.file, control) || !active() {
                     break;
                 }
                 let _ = control.set(&interfaces.file, MUTE, [u8::from(muted)]);
@@ -716,7 +752,7 @@ impl InputLevel {
 
 fn feature_controls(
     feature: &uac::Feature,
-    ac: &uac::Control<'_>,
+    ac: &uac::Control,
     selector: u8,
 ) -> impl Iterator<Item = Control> {
     let master = feature.channels[0] & selector != 0;
