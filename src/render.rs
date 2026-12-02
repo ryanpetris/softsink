@@ -1,18 +1,20 @@
 use std::collections::VecDeque;
 use std::error::Error;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use egui_wgpu::ScreenDescriptor;
 use wgpu::*;
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
+use winit::event_loop::EventLoopProxy;
 use winit::window::Window;
 
 use crate::audio::{Audio, Figures};
-use crate::capture::{Frame, Inbox, Mode};
+use crate::capture::{Event, Frame, Inbox, Mode};
 use crate::decode::{Color, Layout, LayoutKind};
 use crate::orientation::Orientation;
 use crate::platform::{self, monotonic_now};
@@ -24,6 +26,7 @@ use crate::ui::{Ui, video_area};
 const LIVE: Duration = Duration::from_millis(100);
 /// Redraw interval for animations when no video arrives.
 const ANIMATION_FRAME: Duration = Duration::from_millis(8);
+const SURFACE_RETRY: Duration = Duration::from_millis(100);
 const ORIENTATION_OFFSET: u64 = 32;
 const CROP_OFFSET: u64 = ORIENTATION_OFFSET + 16;
 const FULL_CROP: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
@@ -31,10 +34,11 @@ const FULL_CROP: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 pub struct Renderer {
     pub window: Arc<Window>,
     instance: Instance,
-    surface: Surface<'static>,
+    surface: Option<Surface<'static>>,
     config: SurfaceConfiguration,
     size: PhysicalSize<u32>,
     device: Device,
+    device_loss: Arc<OnceLock<String>>,
     queue: Queue,
     pipeline: RenderPipeline,
     corners: RenderPipeline,
@@ -64,6 +68,7 @@ struct Video {
 /// clipboard thread maps once the GPU finishes.
 pub struct Snapshot {
     pub device: Device,
+    device_loss: Arc<OnceLock<String>>,
     pub buffer: Buffer,
     pub width: u32,
     pub height: u32,
@@ -85,7 +90,7 @@ impl Snapshot {
             if stop.load(Ordering::Relaxed) {
                 return Err("clipboard is closed".into());
             }
-            self.device.poll(PollType::Poll)?;
+            with_device(&self.device_loss, || self.device.poll(PollType::Poll))??;
             if let Ok(result) = map_result.try_recv() {
                 result?;
                 break;
@@ -333,8 +338,33 @@ async fn fallback(
     None
 }
 
+/// wgpu polling and egui staging can panic on device loss. Other panics still
+/// reach the caller.
+fn with_device<T>(loss: &OnceLock<String>, run: impl FnOnce() -> T) -> Result<T, &str> {
+    if let Some(reason) = loss.get() {
+        return Err(reason);
+    }
+    match catch_unwind(AssertUnwindSafe(run)) {
+        Ok(result) => Ok(result),
+        Err(panic) => Err(loss.get().unwrap_or_else(|| resume_unwind(panic))),
+    }
+}
+
+fn create_surface(
+    instance: &Instance,
+    window: Arc<Window>,
+) -> Result<Surface<'static>, Box<dyn Error>> {
+    // The Vulkan backend panics if the compositor rejects a Wayland surface.
+    catch_unwind(AssertUnwindSafe(|| instance.create_surface(window)))
+        .map_err(|_| "Graphics backend could not create the window surface")?
+        .map_err(Into::into)
+}
+
 impl Renderer {
-    pub async fn new(window: Arc<Window>) -> Result<Self, Box<dyn Error>> {
+    pub async fn new(
+        window: Arc<Window>,
+        proxy: EventLoopProxy<Event>,
+    ) -> Result<Self, Box<dyn Error>> {
         let descriptor = InstanceDescriptor::new_without_display_handle();
         // FXC ships in the system directory, which Windows searches before
         // the working directory and the PATH, where a stray DXC could
@@ -346,7 +376,7 @@ impl Renderer {
             descriptor
         };
         let instance = Instance::new(descriptor);
-        let surface = instance.create_surface(window.clone())?;
+        let surface = create_surface(&instance, window.clone())?;
         let preferred = instance
             .request_adapter(&RequestAdapterOptions {
                 compatible_surface: Some(&surface),
@@ -378,6 +408,25 @@ impl Renderer {
                 .await
                 .ok_or(error)?,
         };
+        let device_loss = Arc::new(OnceLock::new());
+        let loss = device_loss.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            let _ = loss.set(if message.is_empty() {
+                format!("{reason:?}")
+            } else {
+                message
+            });
+            // A frame event wakes the UI even when capture is idle. The loss
+            // belongs to this device, so a late wake cannot replace its successor.
+            let _ = proxy.send_event(Event::Frame);
+        });
+        let loss = device_loss.clone();
+        device.on_uncaptured_error(Arc::new(move |error| {
+            // Allocation and validation errors can follow the device-lost callback.
+            if loss.get().is_none() {
+                panic!("wgpu error: {error}");
+            }
+        }));
         let size = window.inner_size();
         let config = SurfaceConfiguration {
             usage: TextureUsages::RENDER_ATTACHMENT,
@@ -457,14 +506,18 @@ impl Renderer {
             window.theme(),
             Some(device.limits().max_texture_dimension_2d as usize),
         );
-        let overlay = egui_wgpu::Renderer::new(&device, format, Default::default());
+        let overlay = with_device(&device_loss, || {
+            egui_wgpu::Renderer::new(&device, format, Default::default())
+        })
+        .map_err(|reason| format!("Graphics device lost during setup: {reason}"))?;
         let mut renderer = Self {
             window,
             instance,
-            surface,
+            surface: Some(surface),
             config,
             size,
             device,
+            device_loss,
             queue,
             pipeline,
             corners,
@@ -479,17 +532,36 @@ impl Renderer {
             rounded: false,
             presented: false,
         };
-        renderer.resize(size);
+        renderer.resize(size)?;
+        if let Some(reason) = renderer.device_loss() {
+            return Err(format!("Graphics device lost during setup: {reason}").into());
+        }
         Ok(renderer)
     }
 
-    pub fn resize(&mut self, size: PhysicalSize<u32>) {
+    pub fn device_loss(&self) -> Option<&str> {
+        self.device_loss.get().map(String::as_str)
+    }
+
+    pub fn resize(&mut self, size: PhysicalSize<u32>) -> Result<(), Box<dyn Error>> {
         self.size = size;
         if size.width != 0 && size.height != 0 {
             self.config.width = size.width;
             self.config.height = size.height;
-            self.surface.configure(&self.device, &self.config);
+            let surface = match &self.surface {
+                Some(surface) => surface,
+                None => self
+                    .surface
+                    .insert(create_surface(&self.instance, self.window.clone())?),
+            };
+            let scope = self.device.push_error_scope(ErrorFilter::Validation);
+            surface.configure(&self.device, &self.config);
+            if let Some(error) = pollster::block_on(scope.pop()) {
+                self.surface = None;
+                return Err(error.into());
+            }
         }
+        Ok(())
     }
 
     pub fn egui_ctx(&self) -> &egui::Context {
@@ -535,9 +607,10 @@ impl Renderer {
     /// Draws the latest frame and the interface, and returns when the
     /// interface needs the next redraw if no frame arrives first.
     pub fn draw(&mut self, inbox: &Mutex<Inbox>, ui: &mut Ui, audio: &Audio) -> Option<Instant> {
-        if self.size.width == 0 || self.size.height == 0 {
+        if self.size.width == 0 || self.size.height == 0 || self.device_loss().is_some() {
             return None;
         }
+        let mut configure = self.surface.is_none();
         let rounded = ui.rounded_corners(&self.window);
         if self.rounded != rounded {
             self.rounded = rounded;
@@ -549,26 +622,37 @@ impl Renderer {
                 } else {
                     CompositeAlphaMode::Auto
                 };
-                self.surface.configure(&self.device, &self.config);
+                configure = true;
             }
             platform::round_corners(&self.window, rounded);
         }
-        let output = match self.surface.get_current_texture() {
+        if configure && self.resize(self.size).is_err() {
+            return Some(Instant::now() + SURFACE_RETRY);
+        }
+        if self.device_loss().is_some() {
+            return None;
+        }
+        let mut next = self.surface.as_ref()?.get_current_texture();
+        if matches!(next, CurrentSurfaceTexture::Outdated)
+            && self.resize(self.window.inner_size()).is_ok()
+            && self.size.width != 0
+            && self.size.height != 0
+            && self.device_loss().is_none()
+        {
+            next = self.surface.as_ref()?.get_current_texture();
+        }
+        let output = match next {
             CurrentSurfaceTexture::Success(output) | CurrentSurfaceTexture::Suboptimal(output) => {
                 output
             }
-            CurrentSurfaceTexture::Outdated => {
-                self.resize(self.window.inner_size());
-                self.window.request_redraw();
-                return None;
+            _ if self.device_loss().is_some() => return None,
+            CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Timeout => {
+                return Some(Instant::now() + SURFACE_RETRY);
             }
             CurrentSurfaceTexture::Lost => {
-                if let Ok(surface) = self.instance.create_surface(self.window.clone()) {
-                    self.surface = surface;
-                    self.resize(self.window.inner_size());
-                    self.window.request_redraw();
-                }
-                return None;
+                self.surface = None;
+                self.size = self.window.inner_size();
+                return Some(Instant::now() + SURFACE_RETRY);
             }
             _ => {
                 let mut inbox = inbox.lock().unwrap();
@@ -590,6 +674,10 @@ impl Renderer {
         let view = output
             .texture
             .create_view(&TextureViewDescriptor::default());
+        if self.device_loss().is_some() {
+            output.texture.destroy();
+            return None;
+        }
         let mut encoder = self
             .device
             .create_command_encoder(&CommandEncoderDescriptor::default());
@@ -624,13 +712,20 @@ impl Renderer {
             free.extend(output.textures_delta.free.drain());
         }
         if !paint.is_empty() {
-            callback_commands = self.overlay.update_buffers(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                &paint,
-                &screen,
-            );
+            let commands = with_device(&self.device_loss, || {
+                self.overlay.update_buffers(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &paint,
+                    &screen,
+                )
+            });
+            let Ok(commands) = commands else {
+                output.texture.destroy();
+                return None;
+            };
+            callback_commands = commands;
         }
         let top = ui.video_top(&self.window);
         let area = video_area(top, &screen);
@@ -689,6 +784,12 @@ impl Renderer {
             .submit(callback_commands.into_iter().chain([encoder.finish()]));
         let now = monotonic_now();
         self.queue.present(output);
+        if self.device_loss().is_some() {
+            // A lost device can leave the acquired texture holding the Vulkan
+            // semaphore that wgpu releases when the surface is dropped.
+            view.texture().destroy();
+            return None;
+        }
         #[cfg(target_os = "android")]
         if !self.presented {
             platform::show_window();
@@ -715,6 +816,9 @@ impl Renderer {
     /// Renders the current frame at its oriented capture size and copies it
     /// into a mappable buffer, or returns `None` while there is no frame.
     pub fn snapshot(&self) -> Option<Snapshot> {
+        if self.device_loss().is_some() {
+            return None;
+        }
         let video = self.video.as_ref()?;
         let [width, height] = self
             .orientation?
@@ -778,6 +882,7 @@ impl Renderer {
         self.queue.submit([encoder.finish()]);
         Some(Snapshot {
             device: self.device.clone(),
+            device_loss: self.device_loss.clone(),
             buffer,
             width: size.width,
             height: size.height,
@@ -914,6 +1019,73 @@ mod tests {
     use super::{latency_top, percentile, surface_format};
     use crate::platform;
     use wgpu::{CompositeAlphaMode, SurfaceCapabilities, TextureFormat};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a Wayland display and a Vulkan adapter with mailbox presentation"]
+    fn device_loss_redraws_the_same_window_while_capture_is_idle() {
+        use crate::{App, Blocked, LoadError, Startup};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use winit::event_loop::EventLoop;
+        use winit::platform::pump_events::EventLoopExtPumpEvents;
+        use winit::platform::wayland::EventLoopBuilderExtWayland;
+
+        let mut events = EventLoop::with_user_event()
+            .with_wayland()
+            .with_any_thread(true)
+            .build()
+            .unwrap();
+        let blocked = Blocked::new(LoadError {
+            path: "config.toml".into(),
+            detail: "invalid settings".into(),
+        })
+        .unwrap();
+        let mut app = App {
+            startup: Startup::Blocked(Box::new(blocked)),
+            proxy: events.create_proxy(),
+            modifiers: Default::default(),
+            renderer: None,
+            redraw_at: None,
+            error: None,
+        };
+        let mut presented = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                events.pump_app_events(Some(Duration::from_millis(100)), app);
+                assert!(app.error.is_none(), "{:?}", app.error);
+                if let Some(renderer) = &app.renderer
+                    && renderer.presented
+                    && renderer.device_loss().is_none()
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for a frame");
+            }
+        };
+        presented(&mut app);
+        let old = app.renderer.as_ref().unwrap();
+        let window = old.window.clone();
+        let lost = old.device_loss.clone();
+        old.device.destroy();
+        old.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        assert!(lost.get().is_some());
+        presented(&mut app);
+        assert!(Arc::ptr_eq(&window, &app.renderer.as_ref().unwrap().window));
+        assert!(app.startup.view().0.settings_error.is_some());
+
+        // A clipboard snapshot can retain the device past suspension.
+        let retired = app.renderer.take().unwrap().device.clone();
+        let resumed = app.open_renderer(window).unwrap();
+        let active = resumed.device_loss.clone();
+        app.renderer = Some(resumed);
+        retired.destroy();
+        retired.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        presented(&mut app);
+        assert!(Arc::ptr_eq(&active, &app.renderer.unwrap().device_loss));
+    }
 
     #[test]
     fn an_adapter_qualifies_only_with_the_platform_present_mode() {

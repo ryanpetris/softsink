@@ -200,10 +200,8 @@ impl ApplicationHandler<Event> for App {
             let attributes = platform::window_attributes(event_loop, attributes);
             let hidden = !attributes.visible;
             let window = Arc::new(event_loop.create_window(attributes)?);
-            let renderer = pollster::block_on(Renderer::new(window.clone()))?;
-            ui::theme(renderer.egui_ctx());
+            let renderer = self.open_renderer(window.clone())?;
             self.startup.view().0.resize(&window, window.inner_size());
-            window.request_redraw();
             Ok((renderer, hidden))
         })();
         match result {
@@ -245,19 +243,43 @@ impl ApplicationHandler<Event> for App {
         self.startup.view().0.forget_input();
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: Event) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
         // A failed startup is on its way out and leaves the settings as they
         // were.
-        if self.error.is_some() {
+        if self.error.is_some() || event_loop.exiting() {
             return;
         }
         #[cfg(target_os = "android")]
         if let Event::Lifecycle(state) = event {
             if state == -1 {
-                _event_loop.exit();
+                event_loop.exit();
             } else {
                 self.capture_active(state == 1);
             }
+            return;
+        }
+        if matches!(event, Event::Frame)
+            && let Some(renderer) = &self.renderer
+            && let Some(reason) = renderer.device_loss()
+        {
+            let error = if renderer.presented {
+                eprintln!("Graphics device lost: {reason}");
+                let window = renderer.window.clone();
+                self.renderer = None;
+                self.redraw_at = None;
+                self.startup.view().0.forget_input();
+                match self.open_renderer(window) {
+                    Ok(renderer) => {
+                        self.renderer = Some(renderer);
+                        return;
+                    }
+                    Err(error) => format!("Cannot restore graphics device: {error}"),
+                }
+            } else {
+                format!("Graphics device lost before the first frame: {reason}")
+            };
+            self.error = Some(error.into());
+            event_loop.exit();
             return;
         }
         let Some(session) = self.startup.session_mut() else {
@@ -437,7 +459,7 @@ impl ApplicationHandler<Event> for App {
         }
         match event {
             WindowEvent::Resized(size) => {
-                renderer.resize(size);
+                let _ = renderer.resize(size);
                 ui.resize(&window, size);
                 window.request_redraw();
             }
@@ -507,6 +529,13 @@ impl ApplicationHandler<Event> for App {
 }
 
 impl App {
+    fn open_renderer(&self, window: Arc<Window>) -> Result<Renderer, Box<dyn Error>> {
+        let renderer = pollster::block_on(Renderer::new(window, self.proxy.clone()))?;
+        ui::theme(renderer.egui_ctx());
+        renderer.window.request_redraw();
+        Ok(renderer)
+    }
+
     fn save_settings(&mut self) {
         if let Some(session) = self.startup.session_mut() {
             session.save_settings();
