@@ -89,6 +89,7 @@ pub struct InputLevel {
     _listener: pw::device::DeviceListener,
     device: pw::device::Device,
     route: Rc<RefCell<Option<Route>>>,
+    route_pending: Cell<bool>,
     balance: Balance,
     core: pw::core::CoreRc,
     _context: pw::context::ContextRc,
@@ -96,12 +97,18 @@ pub struct InputLevel {
 }
 
 impl InputLevel {
-    /// Asks PipeWire for the device's routes and waits for them. A
-    /// subscription delivers the routes once but not their later changes.
+    /// Refreshes the input route and reports whether PipeWire returns it.
     fn update(&self) -> bool {
+        // Drain a timed-out enumeration before its replies can fill the new cache.
+        if self.route_pending.get() && round_trip(&self.mainloop, &self.core).is_err() {
+            return false;
+        }
+        self.route.borrow_mut().take();
         self.device
             .enum_params(0, Some(ParamType::Route), 0, u32::MAX);
-        round_trip(&self.mainloop, &self.core).is_ok()
+        let done = round_trip(&self.mainloop, &self.core).is_ok();
+        self.route_pending.set(!done);
+        done && self.route.borrow().is_some()
     }
 
     /// The level PipeWire last reported.
@@ -120,31 +127,37 @@ impl InputLevel {
 
     pub fn set_volume(&self, volume: f32) -> bool {
         self.send(|route| {
-            let volumes = route.volumes.as_deref().unwrap_or(&[1.0]);
-            Property::new(
+            let volumes = route.volumes.as_deref()?;
+            Some(Property::new(
                 spa_sys::SPA_PROP_channelVolumes,
                 Value::ValueArray(ValueArray::Float(
                     self.balance.scale(volumes, volume.powi(3)),
                 )),
-            )
+            ))
         })
     }
 
     pub fn set_muted(&self, muted: bool) {
-        self.send(|_| Property::new(spa_sys::SPA_PROP_mute, Value::Bool(muted)));
+        self.send(|route| {
+            route.muted?;
+            Some(Property::new(spa_sys::SPA_PROP_mute, Value::Bool(muted)))
+        });
     }
 
     /// Sends one route property to PipeWire for the route as it stands now,
     /// so a port chosen elsewhere is kept. The value reads back once
     /// PipeWire applies it.
-    fn send(&self, property: impl FnOnce(&Route) -> Property) -> bool {
+    fn send(&self, property: impl FnOnce(&Route) -> Option<Property>) -> bool {
         if !self.update() {
             return false;
         }
         let Some(route) = self.route.borrow().clone() else {
             return false;
         };
-        let value = route_value(&route, property(&route));
+        let Some(property) = property(&route) else {
+            return false;
+        };
+        let value = route_value(&route, property);
         let Ok((bytes, _)) = PodSerializer::serialize(Cursor::new(Vec::new()), &value) else {
             return false;
         };
@@ -380,18 +393,15 @@ fn open_input(video: PathBuf) -> InputResult {
                             }
                         })
                         .register();
-                    device.enum_params(0, Some(ParamType::Route), 0, u32::MAX);
-                    // Without a route the input still plays at its own level.
-                    (round_trip(&mainloop, &core).is_ok() && route.borrow().is_some()).then(|| {
-                        InputLevel {
-                            _listener: listener,
-                            device,
-                            route,
-                            balance: Balance::default(),
-                            core,
-                            _context: context,
-                            mainloop,
-                        }
+                    Some(InputLevel {
+                        _listener: listener,
+                        device,
+                        route,
+                        route_pending: Cell::new(false),
+                        balance: Balance::default(),
+                        core,
+                        _context: context,
+                        mainloop,
                     })
                 }
                 None => None,
