@@ -14,6 +14,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
+      android_code: ${{ steps.version.outputs.android_code }}
       epoch: ${{ steps.version.outputs.epoch }}
     steps:
       - uses: actions/checkout@v7
@@ -22,8 +23,14 @@ jobs:
       - name: Validate release tag
         id: version
         run: |
-          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          version=${GITHUB_REF_NAME#v}
+          if [[ "$version" == 0.0.0 ]]; then
+            echo "Version 0.0.0 is reserved for local builds" >&2
+            exit 1
+          fi
+          android_code=$(SOFTSINK_VERSION="$version" python3 tools/version.py --android-code)
+          echo "android_code=$android_code" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "epoch=$(git show -s --format=%ct HEAD)" >> "$GITHUB_OUTPUT"
 
   linux:
@@ -214,12 +221,14 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
           cargo install cargo-ndk --version 4.1.2 --locked
       - name: Build and check the Android APK
+        env:
+          ANDROID_VERSION_CODE: ${{ needs.validate.outputs.android_code }}
         run: |
           python3 tools/package_android.py release
           package="build/release/softsink-$SOFTSINK_VERSION-android-arm64.apk"
           python3 tools/check_release_archive.py "$package" "$SOFTSINK_VERSION"
           badging=$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$package")
-          grep -F " versionName='$SOFTSINK_VERSION'" <<< "$badging"
+          grep -F " versionCode='$ANDROID_VERSION_CODE' versionName='$SOFTSINK_VERSION'" <<< "$badging"
           grep -Fx "sdkVersion:'29'" <<< "$badging"
           grep -Fx "native-code: 'arm64-v8a'" <<< "$badging"
       - name: Sign the Android APK

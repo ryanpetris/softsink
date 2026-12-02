@@ -116,6 +116,8 @@ Tracked manifests use `0.0.0`. Set `SOFTSINK_VERSION` to `MAJOR.MINOR.PATCH` (no
 - `SOURCE_DATE_EPOCH`: Unix timestamp in seconds for deterministic package timestamps.
 - `SOFTSINK_HOMEPAGE`: Package homepage URL override (defaults to `https://github.com/ryanpetris/softsink`).
 
+Android builds compute `versionCode` from `SOFTSINK_VERSION` as `MAJOR * 1,000,000 + MINOR * 1,000 + PATCH`. For example, `0.3.4` or tag `v0.3.4` gives 3004. A local `0.0.0` build uses 1, and release tags cannot use `v0.0.0`. `MINOR` and `PATCH` each go up to 999, and `versionCode` cannot exceed 2,100,000,000.
+
 The GitHub Actions release workflow (`.github/workflows/release.yml`) triggers on `vMAJOR.MINOR.PATCH` tags, strips the leading `v` for `SOFTSINK_VERSION`, sets `SOURCE_DATE_EPOCH` from the tagged commit, builds and checks the Linux, Windows, macOS, and Android packages, and publishes them alongside `SHA256SUMS`.
 
 ## Packaging with Containers
