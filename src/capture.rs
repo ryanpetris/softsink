@@ -144,6 +144,9 @@ pub enum Event {
     Frame,
     Status(Status),
     ModeFailed(String, Mode),
+    #[cfg(target_os = "linux")]
+    Encoded(crate::platform::clipboard::Encoded),
+    #[cfg(not(target_os = "linux"))]
     Encoded(Vec<u8>),
 }
 

@@ -113,6 +113,16 @@ struct TitleBarPress {
     native: Option<platform::Press>,
 }
 
+/// What asked for a copy of the frame on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyInput {
+    Shortcut,
+    /// A mouse click or a tap on the copy button.
+    Pointer,
+    /// Enter or Space on the copy button.
+    Keyboard,
+}
+
 pub struct Ui {
     shell: Shell,
     status: Status,
@@ -127,7 +137,7 @@ pub struct Ui {
     pub quit: bool,
     /// Requests a copy of the frame on screen. Set by the copy button and the
     /// copy shortcut.
-    pub copy: bool,
+    pub copy: Option<CopyInput>,
     copied_at: Option<Instant>,
     commands: Sender<Command>,
     scan: SyncSender<()>,
@@ -196,7 +206,7 @@ impl Ui {
             view: View::default(),
             video_input: VideoInput::default(),
             quit: false,
-            copy: false,
+            copy: None,
             copied_at: None,
             commands,
             scan,
@@ -1181,12 +1191,15 @@ impl Ui {
         } else {
             icon::IMAGES
         };
-        if ui
+        let button = ui
             .add_enabled_ui(video, |ui| icon_button(ui, glyph, false))
-            .inner
-            .clicked()
-        {
-            self.copy = true;
+            .inner;
+        if button.clicked() {
+            self.copy = Some(if button.clicked_by(PointerButton::Primary) {
+                CopyInput::Pointer
+            } else {
+                CopyInput::Keyboard
+            });
         }
     }
 
@@ -3187,6 +3200,72 @@ mod tests {
         let settings = saved.try_recv().unwrap();
         assert!(!settings.audio_software_muted);
         assert!(settings.audio_software_volume > 0.5);
+    }
+
+    #[test]
+    fn the_copy_button_tells_a_click_from_a_key() {
+        let mut ui = test_ui();
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        type_keys(&ctx, &[egui::Key::Tab, egui::Key::Enter], |root| {
+            ui.copy_button(root, true);
+        });
+        assert_eq!(ui.copy.take(), Some(CopyInput::Keyboard));
+        let pos = focused(&ctx).unwrap().rect.center();
+        for events in [
+            vec![Event::PointerMoved(pos)],
+            vec![press(pos, true)],
+            vec![press(pos, false)],
+        ] {
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |root| ui.copy_button(root, true))
+                .drop_without_applying_deltas();
+        }
+        assert_eq!(ui.copy, Some(CopyInput::Pointer));
+    }
+
+    #[test]
+    fn one_pass_per_activation_copies_once_before_focus_leaves() {
+        let mut ui = test_ui();
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let mut pass = |focused, events| {
+            let raw = egui::RawInput {
+                focused,
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |root| ui.copy_button(root, true))
+                .drop_without_applying_deltas();
+            ui.copy.take()
+        };
+        let unfocus = || vec![Event::WindowFocused(false)];
+
+        // Enter follows Tab with no pass between them.
+        assert_eq!(pass(true, vec![]), None);
+        assert_eq!(pass(true, vec![key(egui::Key::Tab, Modifiers::NONE)]), None);
+        for activate in [egui::Key::Enter, egui::Key::Space] {
+            let copy = pass(true, vec![key(activate, Modifiers::NONE)]);
+            assert_eq!(copy, Some(CopyInput::Keyboard));
+            assert_eq!(pass(false, unfocus()), None);
+            assert_eq!(pass(true, vec![Event::WindowFocused(true)]), None);
+        }
+
+        // A slow stream leaves a whole click or tap waiting for one pass.
+        let pos = focused(&ctx).unwrap().rect.center();
+        let click = vec![
+            Event::PointerMoved(pos),
+            press(pos, true),
+            press(pos, false),
+        ];
+        let tap = [click.clone(), vec![Event::PointerGone]].concat();
+        for events in [click, tap] {
+            assert_eq!(pass(true, events), Some(CopyInput::Pointer));
+            assert_eq!(pass(false, unfocus()), None);
+        }
     }
 
     #[test]

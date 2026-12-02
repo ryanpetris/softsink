@@ -1,13 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error;
+use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
-use smithay_client_toolkit::data_device_manager::WritePipe;
-use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle, PostAction, channel};
+use smithay_client_toolkit::reexports::calloop::{
+    EventLoop, Interest, LoopHandle, Mode, PostAction, channel, generic::Generic,
+};
 use smithay_client_toolkit::reexports::client::backend::{Backend, ObjectId};
 use smithay_client_toolkit::reexports::client::protocol::{
     wl_callback,
@@ -20,16 +22,26 @@ use smithay_client_toolkit::reexports::client::protocol::{
 use smithay_client_toolkit::reexports::client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
 };
+use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::{EventLoopProxy, OwnedDisplayHandle};
+use winit::keyboard::{Key, NamedKey, PhysicalKey};
+use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 
 use crate::capture::Event;
 use crate::render::Snapshot;
+use crate::ui::CopyInput;
 
 const PNG: &str = "image/png";
+const BTN_LEFT: u32 = 0x110;
+const MAX_PASTES: usize = 32;
 
 pub struct Clipboard {
     state: State,
+    frames: mpsc::Sender<(ObjectId, Snapshot)>,
+    shortcut: Option<Serial>,
+    keyboard: Option<Serial>,
+    pointer: Option<Serial>,
     queue: EventQueue<State>,
     conn: Connection,
     _display: OwnedDisplayHandle,
@@ -38,11 +50,72 @@ pub struct Clipboard {
 struct State {
     manager: Option<WlDataDeviceManager>,
     seats: HashMap<u32, Seat>,
-    serial: Option<(u32, u32)>,
-    sources: HashMap<ObjectId, WlDataSource>,
-    jobs: channel::Sender<Job>,
+    inputs: VecDeque<(Input, Serial)>,
+    sources: HashMap<ObjectId, Selection>,
+    waiting: Vec<(ObjectId, PastePipe)>,
+    pastes: channel::Sender<(PastePipe, Arc<Vec<u8>>)>,
+    open_pastes: Arc<AtomicUsize>,
     stopping: Arc<AtomicBool>,
     copied: bool,
+}
+
+#[derive(PartialEq)]
+enum Input {
+    Key(PhysicalKey),
+    Button,
+    Touch(i32),
+}
+
+#[derive(Clone, Copy)]
+struct Serial {
+    seat: u32,
+    serial: u32,
+}
+
+struct Selection {
+    source: WlDataSource,
+    png: Option<Arc<Vec<u8>>>,
+}
+
+#[derive(Debug)]
+struct PastePipe {
+    // Close the descriptor before returning its slot.
+    file: File,
+    _slot: PasteSlot,
+}
+
+impl PastePipe {
+    fn new(fd: OwnedFd, open_pastes: &Arc<AtomicUsize>) -> Option<Self> {
+        // Only the clipboard thread accepts new pastes. The writer releases slots.
+        if open_pastes.load(Ordering::Relaxed) >= MAX_PASTES {
+            return None;
+        }
+        open_pastes.fetch_add(1, Ordering::Relaxed);
+        Some(Self {
+            file: fd.into(),
+            _slot: PasteSlot(Arc::clone(open_pastes)),
+        })
+    }
+}
+
+impl AsFd for PastePipe {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+}
+
+#[derive(Debug)]
+struct PasteSlot(Arc<AtomicUsize>);
+
+impl Drop for PasteSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub struct Encoded {
+    source: ObjectId,
+    png: Result<Vec<u8>, String>,
 }
 
 struct Seat {
@@ -51,7 +124,6 @@ struct Seat {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     touch: Option<wl_touch::WlTouch>,
-    used_serial: Option<u32>,
 }
 
 impl Clipboard {
@@ -67,27 +139,50 @@ impl Clipboard {
         let conn = Connection::from_backend(backend);
         let queue = conn.new_event_queue();
         conn.display().get_registry(&queue.handle(), ());
-        let (jobs, requests) = channel::channel();
+        let (frames, snapshots) = mpsc::channel::<(ObjectId, Snapshot)>();
+        let (pastes, requests) = channel::channel();
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopping);
         let worker = thread::Builder::new()
             .name("clipboard".into())
             .spawn(move || {
-                if let Err(error) = work(requests, &proxy, &stop) {
-                    eprintln!("Clipboard worker stopped: {error}");
-                }
+                thread::scope(|scope| {
+                    scope.spawn(|| {
+                        if let Err(error) = work(requests, &stop) {
+                            eprintln!("Clipboard writer stopped: {error}");
+                        }
+                    });
+                    for (source, snapshot) in snapshots {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let png = snapshot.encode_png(&stop).map_err(|e| e.to_string());
+                        if proxy
+                            .send_event(Event::Encoded(Encoded { source, png }))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
             })?;
         let state = State {
             manager: None,
             seats: HashMap::new(),
-            serial: None,
+            inputs: VecDeque::new(),
             sources: HashMap::new(),
-            jobs,
+            waiting: Vec::new(),
+            pastes,
+            open_pastes: Arc::default(),
             stopping,
             copied: false,
         };
         let clipboard = Self {
             state,
+            frames,
+            shortcut: None,
+            keyboard: None,
+            pointer: None,
             queue,
             conn,
             _display: display,
@@ -95,35 +190,108 @@ impl Clipboard {
         Ok((clipboard, worker))
     }
 
-    pub fn copy(&self, snapshot: Snapshot) {
-        if self.state.jobs.send(Job::Copy(snapshot)).is_err() {
-            eprintln!("Cannot copy the frame: clipboard worker is unavailable");
+    pub fn input(&mut self, event: &WindowEvent) {
+        let input = match event {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state == ElementState::Pressed && !event.repeat => {
+                Input::Key(event.physical_key)
+            }
+            WindowEvent::MouseInput {
+                button: MouseButton::Left,
+                state: ElementState::Released,
+                ..
+            } => Input::Button,
+            WindowEvent::Touch(touch) if touch.phase == TouchPhase::Ended => {
+                Input::Touch(touch.id as i32)
+            }
+            _ => return,
+        };
+        // Winit can deliver several inputs from one read. Match each to the
+        // corresponding event on the guest queue before handling the next.
+        let _ = self.queue.dispatch_pending(&mut self.state);
+        let serial = self.state.take_serial(&input).or_else(|| {
+            // The socket read can end between winit's event and ours.
+            self.queue.roundtrip(&mut self.state).ok()?;
+            self.state.take_serial(&input)
+        });
+        if let WindowEvent::KeyboardInput { event, .. } = event {
+            self.shortcut = serial;
+            if matches!(
+                event.logical_key,
+                Key::Named(NamedKey::Enter | NamedKey::Space)
+            ) {
+                self.keyboard = serial;
+            }
+        } else {
+            self.pointer = serial;
         }
     }
 
-    pub fn publish(&mut self, png: Vec<u8>) -> Result<(), Box<dyn Error>> {
-        let state = &mut self.state;
-        // The input and the encoded frame arrive through separate queues.
-        self.queue.dispatch_pending(state)?;
-        let (seat, serial) = state.serial.ok_or("no Wayland input serial is available")?;
-        let seat = state.seats.get_mut(&seat).ok_or("input seat is gone")?;
-        // Two encodes can complete after the same input event.
-        if seat.used_serial == Some(serial) {
-            return Ok(());
+    pub fn copy(&mut self, snapshot: Snapshot, input: CopyInput) {
+        let serial = match input {
+            CopyInput::Shortcut => self.shortcut.take(),
+            CopyInput::Keyboard => self.keyboard.take(),
+            CopyInput::Pointer => self.pointer.take(),
+        };
+        if let Err(error) = self.claim(snapshot, serial) {
+            eprintln!("Cannot copy the frame: {error}");
         }
+    }
+
+    fn claim(&mut self, snapshot: Snapshot, serial: Option<Serial>) -> Result<(), Box<dyn Error>> {
+        let Serial { seat, serial } = serial.ok_or("no Wayland input serial is available")?;
+        let state = &mut self.state;
+        let seat = state.seats.get(&seat).ok_or("input seat is gone")?;
         let manager = state
             .manager
             .as_ref()
             .ok_or("no Wayland data device manager")?;
         let device = seat.device.as_ref().ok_or("no Wayland data device")?;
-        let qh = self.queue.handle();
-        let source = manager.create_data_source(&qh, Arc::new(png));
+        let source = manager.create_data_source(&self.queue.handle(), ());
         source.offer(PNG.into());
         device.set_selection(Some(&source), serial);
-        seat.used_serial = Some(serial);
+        let _ = self.conn.flush();
         let id = source.id();
-        state.sources.insert(id.clone(), source);
-        self.conn.display().sync(&qh, id);
+        if self.frames.send((id.clone(), snapshot)).is_err() {
+            source.destroy();
+            return Err("clipboard encoder is unavailable".into());
+        }
+        state.sources.insert(id, Selection { source, png: None });
+        Ok(())
+    }
+
+    pub fn publish(&mut self, encoded: Encoded) -> Result<(), Box<dyn Error>> {
+        let state = &mut self.state;
+        let waiting: Vec<_> = state
+            .waiting
+            .extract_if(.., |(id, _)| *id == encoded.source)
+            .collect();
+        let png = match encoded.png {
+            Ok(png) => Arc::new(png),
+            Err(error) => {
+                if let Some(selection) = state.sources.remove(&encoded.source) {
+                    selection.source.destroy();
+                }
+                return Err(error.into());
+            }
+        };
+        // A client can request a paste and then replace the selection while
+        // encoding is in progress. Its open pipe still belongs to this frame.
+        for (_, pipe) in waiting {
+            state
+                .pastes
+                .send((pipe, Arc::clone(&png)))
+                .map_err(|_| "clipboard writer is unavailable")?;
+        }
+        if let Some(selection) = state.sources.get_mut(&encoded.source) {
+            selection.png = Some(png);
+            self.conn
+                .display()
+                .sync(&self.queue.handle(), encoded.source);
+        }
         Ok(())
     }
 
@@ -138,8 +306,8 @@ impl Clipboard {
 impl Drop for Clipboard {
     fn drop(&mut self) {
         self.state.stopping.store(true, Ordering::Relaxed);
-        for source in self.state.sources.values() {
-            source.destroy();
+        for selection in self.state.sources.values() {
+            selection.source.destroy();
         }
         self.state.seats.clear();
         let _ = self.conn.flush();
@@ -188,7 +356,6 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                         keyboard: None,
                         pointer: None,
                         touch: None,
-                        used_serial: None,
                     },
                 );
             }
@@ -271,8 +438,18 @@ impl Dispatch<wl_seat::WlSeat, u32> for State {
     }
 }
 
+impl State {
+    fn take_serial(&mut self, input: &Input) -> Option<Serial> {
+        let index = self.inputs.iter().position(|(queued, _)| queued == input)?;
+        self.inputs
+            .drain(..=index)
+            .next_back()
+            .map(|(_, serial)| serial)
+    }
+}
+
 macro_rules! track_serial {
-    ($module:ident::$proxy:ident, $serial:ident in $pattern:pat) => {
+    ($module:ident::$proxy:ident, $serial:ident in $pattern:pat => $input:expr) => {
         impl Dispatch<$module::$proxy, u32> for State {
             fn event(
                 state: &mut Self,
@@ -283,7 +460,13 @@ macro_rules! track_serial {
                 _: &QueueHandle<Self>,
             ) {
                 if let $pattern = event {
-                    state.serial = Some((seat, $serial));
+                    state.inputs.push_back((
+                        $input,
+                        Serial {
+                            seat,
+                            serial: $serial,
+                        },
+                    ));
                 }
             }
         }
@@ -293,10 +476,15 @@ macro_rules! track_serial {
 track_serial!(wl_keyboard::WlKeyboard, serial in wl_keyboard::Event::Key {
     serial,
     state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+    key, ..
+} => Input::Key(PhysicalKey::from_scancode(key)));
+track_serial!(wl_pointer::WlPointer, serial in wl_pointer::Event::Button {
+    serial,
+    button: BTN_LEFT,
+    state: WEnum::Value(wl_pointer::ButtonState::Released),
     ..
-});
-track_serial!(wl_pointer::WlPointer, serial in wl_pointer::Event::Button { serial, .. });
-track_serial!(wl_touch::WlTouch, serial in wl_touch::Event::Down { serial, .. });
+} => Input::Button);
+track_serial!(wl_touch::WlTouch, serial in wl_touch::Event::Up { serial, id, .. } => Input::Touch(id));
 
 delegate_noop!(State: ignore WlDataDeviceManager);
 delegate_noop!(State: ignore wl_data_offer::WlDataOffer);
@@ -325,21 +513,29 @@ impl Dispatch<WlDataDevice, ()> for State {
     }
 }
 
-impl Dispatch<WlDataSource, Arc<Vec<u8>>> for State {
+impl Dispatch<WlDataSource, ()> for State {
     fn event(
         state: &mut Self,
         source: &WlDataSource,
         event: wl_data_source::Event,
-        png: &Arc<Vec<u8>>,
+        _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         match event {
             wl_data_source::Event::Send { mime_type, fd } if mime_type == PNG => {
-                let _ = state.jobs.send(Job::Paste(fd.into(), Arc::clone(png)));
+                let id = source.id();
+                if let Some(selection) = state.sources.get(&id)
+                    && let Some(pipe) = PastePipe::new(fd, &state.open_pastes)
+                {
+                    if let Some(png) = &selection.png {
+                        let _ = state.pastes.send((pipe, Arc::clone(png)));
+                    } else {
+                        state.waiting.push((id, pipe));
+                    }
+                }
             }
-            wl_data_source::Event::Cancelled => {
-                state.sources.remove(&source.id());
+            wl_data_source::Event::Cancelled if state.sources.remove(&source.id()).is_some() => {
                 source.destroy();
             }
             _ => {}
@@ -358,58 +554,45 @@ impl Dispatch<wl_callback::WlCallback, ObjectId> for State {
     ) {
         if state.sources.contains_key(source) {
             state.copied = true;
-        } else {
-            eprintln!("Cannot copy the frame: Wayland cancelled the selection");
         }
     }
 }
 
-enum Job {
-    Copy(Snapshot),
-    Paste(WritePipe, Arc<Vec<u8>>),
-}
-
 fn work(
-    requests: channel::Channel<Job>,
-    proxy: &EventLoopProxy<Event>,
+    requests: channel::Channel<(PastePipe, Arc<Vec<u8>>)>,
     stop: &AtomicBool,
 ) -> Result<(), Box<dyn Error>> {
     let mut event_loop = EventLoop::try_new()?;
     let handle = event_loop.handle();
     let pipes = handle.clone();
-    handle.insert_source(requests, move |event, _, &mut ()| {
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
-        match event {
-            channel::Event::Msg(Job::Copy(snapshot)) => match snapshot.encode_png(stop) {
-                Ok(png) => {
-                    let _ = proxy.send_event(Event::Encoded(png));
-                }
-                Err(error) if !stop.load(Ordering::Relaxed) => {
-                    eprintln!("Cannot copy the frame: {error}")
-                }
-                Err(_) => {}
-            },
-            channel::Event::Msg(Job::Paste(pipe, png)) => write_pipe(&pipes, pipe, png),
-            channel::Event::Closed => {}
+    let requests = handle.insert_source(requests, move |event, _, &mut ()| {
+        if let channel::Event::Msg((pipe, png)) = event {
+            write_pipe(&pipes, pipe, png);
         }
     })?;
-    while !stop.load(Ordering::Relaxed) {
-        event_loop.dispatch(None, &mut ())?;
-    }
-    Ok(())
+    let result = loop {
+        if stop.load(Ordering::Relaxed) {
+            break Ok(());
+        }
+        if let Err(error) = event_loop.dispatch(None, &mut ()) {
+            break Err(error.into());
+        }
+    };
+    // The request callback owns a loop handle. Remove it before dropping the loop.
+    handle.remove(requests);
+    result
 }
 
-fn write_pipe(handle: &LoopHandle<'_, ()>, pipe: WritePipe, png: Arc<Vec<u8>>) {
-    let fd = pipe.as_raw_fd();
+fn write_pipe(handle: &LoopHandle<'_, ()>, pipe: PastePipe, png: Arc<Vec<u8>>) {
+    let fd = pipe.as_fd().as_raw_fd();
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return;
     }
     let mut written = 0;
-    let _ = handle.insert_source(pipe, move |_, file, _| {
-        match (&**file).write(&png[written..]) {
+    let pipe = Generic::new(pipe, Interest::WRITE, Mode::Level);
+    let _ = handle.insert_source(pipe, move |_, pipe, _| {
+        Ok(match (&pipe.file).write(&png[written..]) {
             Ok(n) if n > 0 && written + n < png.len() => {
                 written += n;
                 PostAction::Continue
@@ -423,6 +606,50 @@ fn write_pipe(handle: &LoopHandle<'_, ()>, pipe: WritePipe, png: Arc<Vec<u8>>) {
                 PostAction::Continue
             }
             _ => PostAction::Remove,
-        }
+        })
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn waiting_queued_and_active_pastes_share_a_descriptor_limit() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let sources = [conn.display().id(), ObjectId::null()];
+
+        let open_pastes = Arc::default();
+        let open_pipe = || {
+            let (_reader, writer) = io::pipe().unwrap();
+            PastePipe::new(writer.into(), &open_pastes)
+        };
+        let event_loop = EventLoop::try_new().unwrap();
+        let (_active_reader, active_writer) = io::pipe().unwrap();
+        let active = PastePipe::new(active_writer.into(), &open_pastes).unwrap();
+        let png = Arc::new(vec![1]);
+        write_pipe(&event_loop.handle(), active, Arc::clone(&png));
+
+        let (sender, queued) = channel::channel();
+        sender.send((open_pipe().unwrap(), png)).unwrap();
+
+        let mut waiting: Vec<_> = (0..MAX_PASTES - 2)
+            .map(|i| (sources[i % 2].clone(), open_pipe().unwrap()))
+            .collect();
+        let (mut reader, writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        assert!(PastePipe::new(writer.into(), &open_pastes).is_none());
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+
+        drop(queued);
+        waiting.push((sources[0].clone(), open_pipe().unwrap()));
+        assert!(open_pipe().is_none());
+
+        drop(event_loop);
+        waiting.push((sources[1].clone(), open_pipe().unwrap()));
+        assert!(open_pipe().is_none());
+    }
 }

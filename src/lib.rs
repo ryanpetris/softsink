@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::{
     ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle,
 };
@@ -35,7 +35,7 @@ use platform::{clipboard, inhibit};
 use render::Renderer;
 use scale::View;
 use settings::{LoadError, Settings};
-use ui::Ui;
+use ui::{CopyInput, Ui};
 
 /// The deadline an otherwise idle loop waits for. Winit runs no callback after
 /// a wake that carries only clipboard events unless a deadline is set, and a
@@ -342,6 +342,14 @@ impl ApplicationHandler<Event> for App {
         let Some(renderer) = &mut self.renderer else {
             return;
         };
+        #[cfg(target_os = "linux")]
+        if let Some(clipboard) = self
+            .startup
+            .session_mut()
+            .and_then(|session| session.clipboard.as_mut())
+        {
+            clipboard.input(&event);
+        }
         let (ui, audio, inbox) = self.startup.view();
         let blocked = ui.settings_error.is_some();
         let window = renderer.window.clone();
@@ -434,7 +442,7 @@ impl ApplicationHandler<Event> for App {
                     _ if self.modifiers == platform::SHORTCUT
                         && platform::unmodified_key(event).as_ref() == Key::Character("c") =>
                     {
-                        ui.copy = true;
+                        ui.copy = Some(CopyInput::Shortcut);
                     }
                     _ if zoom_modifiers(self.modifiers, platform::SHORTCUT) => {
                         #[cfg(target_os = "android")]
@@ -475,6 +483,10 @@ impl ApplicationHandler<Event> for App {
         if for_egui {
             redraw |= renderer.window_event(&event);
         }
+        // A Wayland compositor can refuse a copy once the window loses focus, so
+        // egui handles input that can press the copy button before then, even
+        // if the surface is not ready to draw on.
+        let act = cfg!(target_os = "linux") && for_egui && activates(&event);
         match event {
             WindowEvent::Resized(size) => {
                 let _ = renderer.resize(size);
@@ -487,13 +499,17 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::RedrawRequested => {
                 let empty = Mutex::default();
                 self.redraw_at = renderer.draw(inbox.unwrap_or(&empty), ui, audio);
-                if ui.quit {
-                    event_loop.exit();
-                }
+            }
+            _ if act => {
+                renderer.handle_input(ui, audio);
+                window.request_redraw();
             }
             // While video is live, the next frame picks up the input.
             _ if redraw && !renderer.live() => window.request_redraw(),
             _ => {}
+        }
+        if ui.quit {
+            event_loop.exit();
         }
         // Quit wins when both dialog answers land in one frame, so a quitting
         // app never starts a session that saves over the malformed file.
@@ -501,12 +517,18 @@ impl ApplicationHandler<Event> for App {
         // Copies the frame on screen after a press of the copy button or the
         // copy shortcut. The next frame's upload queues after the snapshot, so
         // it cannot change the copied image.
-        if std::mem::take(&mut ui.copy)
-            && let Startup::Running(session) = &self.startup
-            && let Some(clipboard) = &session.clipboard
+        if let Some(input) = ui.copy.take()
+            && let Some(session) = self.startup.session_mut()
+            && let Some(clipboard) = &mut session.clipboard
             && let Some(snapshot) = renderer.snapshot()
         {
-            clipboard.copy(snapshot);
+            #[cfg(target_os = "linux")]
+            clipboard.copy(snapshot, input);
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = input;
+                clipboard.copy(snapshot);
+            }
         }
         if resume {
             self.resume(event_loop);
@@ -702,6 +724,19 @@ fn navigates(key: &Key, repeat: bool, modifiers: ModifiersState) -> bool {
         }
 }
 
+/// Whether `event` can activate a control. Every key press counts, since Tab
+/// and the arrows move the focus that a following Enter or Space acts on.
+fn activates(event: &WindowEvent) -> bool {
+    match event {
+        WindowEvent::KeyboardInput { event, .. } => event.state.is_pressed(),
+        WindowEvent::MouseInput { state, button, .. } => {
+            *button == MouseButton::Left && !state.is_pressed()
+        }
+        WindowEvent::Touch(touch) => touch.phase == TouchPhase::Ended,
+        _ => false,
+    }
+}
+
 /// Runs the app on `event_loop`, which the platform's entry point builds.
 pub fn run(event_loop: EventLoop<Event>) -> Result<(), Box<dyn Error>> {
     #[cfg(target_os = "macos")]
@@ -855,6 +890,39 @@ mod tests {
         }
         assert!(!navigates(&Key::Named(NamedKey::Escape), false, none));
         assert!(!navigates(&Key::Character("c".into()), false, none));
+    }
+
+    #[test]
+    fn a_left_release_or_a_lifted_finger_activates() {
+        let device_id = winit::event::DeviceId::dummy();
+        for (button, state, expected) in [
+            (MouseButton::Left, ElementState::Released, true),
+            (MouseButton::Left, ElementState::Pressed, false),
+            (MouseButton::Right, ElementState::Released, false),
+        ] {
+            let event = WindowEvent::MouseInput {
+                device_id,
+                state,
+                button,
+            };
+            assert_eq!(activates(&event), expected, "{event:?}");
+        }
+        for (phase, expected) in [
+            (TouchPhase::Started, false),
+            (TouchPhase::Moved, false),
+            (TouchPhase::Ended, true),
+            (TouchPhase::Cancelled, false),
+        ] {
+            let event = WindowEvent::Touch(winit::event::Touch {
+                device_id,
+                phase,
+                location: (0.0, 0.0).into(),
+                force: None,
+                id: 0,
+            });
+            assert_eq!(activates(&event), expected, "{event:?}");
+        }
+        assert!(!activates(&WindowEvent::Focused(false)));
     }
 
     #[test]

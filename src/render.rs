@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use egui_wgpu::ScreenDescriptor;
 use wgpu::*;
 use winit::dpi::PhysicalSize;
-use winit::event::WindowEvent;
+use winit::event::{TouchPhase, WindowEvent};
 use winit::event_loop::EventLoopProxy;
 use winit::window::Window;
 
@@ -47,6 +47,10 @@ pub struct Renderer {
     orientation: Option<Orientation>,
     video: Option<Video>,
     egui: egui_winit::State,
+    /// The touch egui treats as the pointer.
+    pointer_touch: Option<u64>,
+    /// Whether the interface handled input in a pass that painted nothing.
+    unpainted: bool,
     overlay: egui_wgpu::Renderer,
     stats: Stats,
     last_frame: Option<Instant>,
@@ -350,6 +354,22 @@ fn with_device<T>(loss: &OnceLock<String>, run: impl FnOnce() -> T) -> Result<T,
     }
 }
 
+/// Updates which touch egui treats as the pointer: the first one down, until
+/// it lifts or is cancelled.
+fn track_touch(pointer: &mut Option<u64>, event: &WindowEvent) {
+    if let WindowEvent::Touch(touch) = event {
+        match touch.phase {
+            TouchPhase::Started => {
+                pointer.get_or_insert(touch.id);
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled if *pointer == Some(touch.id) => {
+                *pointer = None;
+            }
+            _ => {}
+        }
+    }
+}
+
 fn create_surface(
     instance: &Instance,
     window: Arc<Window>,
@@ -526,6 +546,8 @@ impl Renderer {
             orientation: None,
             video: None,
             egui,
+            pointer_touch: None,
+            unpainted: false,
             overlay,
             stats: Stats::default(),
             last_frame: None,
@@ -570,6 +592,16 @@ impl Renderer {
 
     /// Passes an event to egui and returns whether egui wants a redraw.
     pub fn window_event(&mut self, event: &WindowEvent) -> bool {
+        track_touch(&mut self.pointer_touch, event);
+        // A Wayland compositor can send the mouse's leave after the touch that
+        // replaces it. egui would forget where the touch is and never see it
+        // lift.
+        if cfg!(target_os = "linux")
+            && self.pointer_touch.is_some()
+            && matches!(event, WindowEvent::CursorLeft { .. })
+        {
+            return false;
+        }
         self.egui.on_window_event(&self.window, event).repaint
     }
 
@@ -602,6 +634,44 @@ impl Renderer {
     pub fn clear_video(&mut self) {
         self.video = None;
         self.last_frame = None;
+    }
+
+    /// Has the interface handle pending input against the frame on screen,
+    /// without needing a surface. The next `draw` paints the result.
+    pub fn handle_input(&mut self, ui: &mut Ui, audio: &Audio) {
+        if self.size.width == 0 || self.size.height == 0 || self.device_loss().is_some() {
+            return;
+        }
+        let input = self.egui.take_egui_input(&self.window);
+        let mut output = self.run_ui(input, ui, audio, &self.screen());
+        for id in output.textures_delta.free.drain() {
+            self.overlay.free_texture(&id);
+        }
+        self.unpainted = true;
+    }
+
+    /// Runs the interface and applies its platform output and texture updates.
+    /// The caller frees textures once nothing it paints uses them.
+    fn run_ui(
+        &mut self,
+        input: egui::RawInput,
+        ui: &mut Ui,
+        audio: &Audio,
+        screen: &ScreenDescriptor,
+    ) -> egui::FullOutput {
+        let mode = self.video.as_ref().map(|video| video.mode);
+        let mut output = self.egui.egui_ctx().run_ui(input, |root| {
+            ui.show(root, &self.window, mode, &self.stats, audio, screen);
+        });
+        self.egui
+            .handle_platform_output(&self.window, std::mem::take(&mut output.platform_output));
+        for (id, deltas) in output.textures_delta.set.drain() {
+            for delta in deltas {
+                self.overlay
+                    .update_texture(&self.device, &self.queue, id, &delta);
+            }
+        }
+        output
     }
 
     /// Draws the latest frame and the interface, and returns when the
@@ -687,29 +757,19 @@ impl Renderer {
         let mut paint = Vec::new();
         let mut free = Vec::new();
         let mut callback_commands = Vec::new();
+        let unpainted = std::mem::take(&mut self.unpainted);
         // Pointer events still update the video input while the controls are hidden.
-        if ui.visible(&self.window) || !input.events.is_empty() {
-            let mode = self.video.as_ref().map(|video| video.mode);
-            let mut output = self.egui.egui_ctx().run_ui(input, |root| {
-                ui.show(root, &self.window, mode, &self.stats, audio, &screen);
-            });
-            self.egui
-                .handle_platform_output(&self.window, output.platform_output);
+        if ui.visible(&self.window) || !input.events.is_empty() || unpainted {
+            let mut output = self.run_ui(input, ui, audio, &screen);
             repaint = output
                 .viewport_output
                 .get(&egui::ViewportId::ROOT)
                 .map(|viewport| viewport.repaint_delay);
+            free.extend(output.textures_delta.free.drain());
             paint = self
                 .egui
                 .egui_ctx()
                 .tessellate(output.shapes, output.pixels_per_point);
-            for (id, deltas) in output.textures_delta.set.drain() {
-                for delta in deltas {
-                    self.overlay
-                        .update_texture(&self.device, &self.queue, id, &delta);
-                }
-            }
-            free.extend(output.textures_delta.free.drain());
         }
         if !paint.is_empty() {
             let commands = with_device(&self.device_loss, || {
@@ -1016,9 +1076,38 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
-    use super::{latency_top, percentile, surface_format};
+    use super::{latency_top, percentile, surface_format, track_touch};
     use crate::platform;
     use wgpu::{CompositeAlphaMode, SurfaceCapabilities, TextureFormat};
+    use winit::event::{DeviceId, Touch, TouchPhase, WindowEvent};
+
+    fn touch(id: u64, phase: TouchPhase) -> WindowEvent {
+        WindowEvent::Touch(Touch {
+            device_id: DeviceId::dummy(),
+            phase,
+            location: (100.0, 100.0).into(),
+            force: None,
+            id,
+        })
+    }
+
+    #[test]
+    fn the_first_touch_is_the_pointer_until_it_ends() {
+        use TouchPhase::{Cancelled, Ended, Moved, Started};
+        let mut pointer = None;
+        for (id, phase, expected) in [
+            (1, Started, Some(1)),
+            (2, Started, Some(1)),
+            (1, Moved, Some(1)),
+            (2, Ended, Some(1)),
+            (1, Ended, None),
+            (3, Started, Some(3)),
+            (3, Cancelled, None),
+        ] {
+            track_touch(&mut pointer, &touch(id, phase));
+            assert_eq!(pointer, expected, "{id} {phase:?}");
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1075,6 +1164,24 @@ mod tests {
         presented(&mut app);
         assert!(Arc::ptr_eq(&window, &app.renderer.as_ref().unwrap().window));
         assert!(app.startup.view().0.settings_error.is_some());
+
+        // A tap that replaces the mouse clicks without a surface to draw on.
+        let device_id = DeviceId::dummy();
+        let renderer = app.renderer.as_mut().unwrap();
+        let surface = renderer.surface.take();
+        renderer.window_event(&WindowEvent::CursorMoved {
+            device_id,
+            position: (50.0, 50.0).into(),
+        });
+        renderer.window_event(&touch(0, TouchPhase::Started));
+        renderer.window_event(&WindowEvent::CursorLeft { device_id });
+        renderer.window_event(&touch(0, TouchPhase::Ended));
+        let (ui, audio, _) = app.startup.view();
+        renderer.handle_input(ui, audio);
+        let clicked = |input: &egui::InputState| input.pointer.any_click();
+        assert!(renderer.egui_ctx().input(clicked));
+        assert!(renderer.unpainted);
+        renderer.surface = surface;
 
         // A clipboard snapshot can retain the device past suspension.
         let retired = app.renderer.take().unwrap().device.clone();
