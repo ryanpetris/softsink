@@ -7,8 +7,8 @@ use egui::containers::menu::{MenuButton, MenuConfig, SubMenuButton};
 use egui::{
     Align, Align2, Button, Color32, CornerRadius, CursorIcon, Event, FontData, FontDefinitions,
     FontFamily, FontId, Frame, Id, LayerId, Margin, Order, PointerButton, Popup,
-    PopupCloseBehavior, Rect, RichText, Sense, Shadow, Slider, Stroke, TextStyle, UiBuilder, pos2,
-    vec2,
+    PopupCloseBehavior, Rect, RichText, Sense, Shadow, Slider, Stroke, StrokeKind, TextStyle,
+    UiBuilder, pos2, vec2,
 };
 use egui_wgpu::ScreenDescriptor;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -41,7 +41,12 @@ const PANEL_WIDTH: f32 = 300.0;
 const PANEL_MARGIN: f32 = 12.0;
 const PANEL_PADDING: f32 = 12.0;
 /// Width of the settings error dialog in points.
-const DIALOG_WIDTH: f32 = 360.0;
+const DIALOG_WIDTH: f32 = 400.0;
+const DIALOG_PADDING: f32 = 20.0;
+/// Height of the dialog's buttons, tall enough for a fingertip.
+const ACTION_HEIGHT: f32 = 40.0;
+const ACTION_PADDING: f32 = 16.0;
+const ACTION_GAP: f32 = 8.0;
 const MENU_WIDTH: f32 = 140.0;
 const CELL_WIDTH: f32 = 60.0;
 const CELL_SPACING: f32 = 4.0;
@@ -61,7 +66,15 @@ const GRAPH_HEIGHT: f32 = 36.0;
 const SURFACE: Color32 = Color32::from_rgba_premultiplied(16, 17, 20, 225);
 const TEXT: Color32 = Color32::from_rgb(226, 228, 233);
 const WEAK: Color32 = Color32::from_rgb(140, 145, 155);
+/// Body text that reads below a title.
+const MUTED: Color32 = Color32::from_rgb(181, 186, 196);
 const ACCENT: Color32 = Color32::from_rgb(110, 168, 255);
+/// Text on an accent fill.
+const ON_ACCENT: Color32 = Color32::from_rgb(16, 17, 20);
+/// What went wrong reading the settings.
+const ERROR: Color32 = Color32::from_rgb(255, 143, 128);
+/// The opaque fill of the dialog, a step above the floating surfaces.
+const RAISED: Color32 = Color32::from_rgb(30, 32, 38);
 const CLOSE: Color32 = Color32::from_rgb(196, 43, 28);
 const BORDER: Stroke = Stroke {
     width: 1.0,
@@ -609,7 +622,8 @@ impl Ui {
     /// Shows the settings error in a dialog centred under the header, over a
     /// backdrop that keeps input from the interface, and records the answer.
     /// The header stays clear of the backdrop so the window can still move,
-    /// resize, and close.
+    /// resize, and close. Quit comes first and Continue with Defaults last,
+    /// in the accent, and Tab visits them in that order.
     fn settings_error(&mut self, ctx: &egui::Context, top: f32) {
         const CONTINUE: &str = "Continue with Defaults";
         const QUIT: &str = "Quit";
@@ -618,7 +632,9 @@ impl Ui {
         };
         let screen = ctx.content_rect();
         let backdrop = screen.with_min_y(screen.top() + top);
-        let width = DIALOG_WIDTH.min(backdrop.width() - 2.0 * PANEL_MARGIN);
+        // The dialog's border lies outside its padding.
+        let inset = 2.0 * (DIALOG_PADDING + BORDER.width);
+        let width = DIALOG_WIDTH.min(backdrop.width() - 2.0 * PANEL_MARGIN) - inset;
         let dialog = egui::Area::new(Id::unique("settings_error"))
             // The dialog covers the bar and the panel, which are foreground
             // areas.
@@ -634,79 +650,98 @@ impl Ui {
                 )
                 .set_min_size(backdrop.size());
                 ui.painter()
-                    .rect_filled(backdrop, 0.0, Color32::from_black_alpha(100));
-                overlay_frame()
-                    .inner_margin(PANEL_PADDING)
+                    .rect_filled(backdrop, 0.0, Color32::from_black_alpha(140));
+                // The dialog is opaque so the window behind it does not show
+                // through its text.
+                Frame::new()
+                    .fill(RAISED)
+                    .stroke(Stroke::new(BORDER.width, Color32::from_white_alpha(14)))
+                    .corner_radius(16)
+                    .shadow(Shadow {
+                        offset: [0, 12],
+                        blur: 40,
+                        spread: 0,
+                        color: Color32::from_black_alpha(140),
+                    })
+                    .inner_margin(DIALOG_PADDING)
                     .show(ui, |ui| {
-                        ui.set_width((width - 2.0 * PANEL_PADDING).max(0.0));
-                        // Text buttons have a fill at rest, which the theme
-                        // leaves off for the icon buttons.
-                        ui.visuals_mut().widgets.inactive.weak_bg_fill =
-                            Color32::from_white_alpha(14);
-                        let padding = ui.spacing().button_padding;
-                        let spacing = ui.spacing().item_spacing.y;
-                        // The buttons sit side by side when both labels fit
-                        // on one row and stack in the same order otherwise.
+                        ui.set_width(width.max(0.0));
+                        // The buttons sit side by side at the right edge when
+                        // both labels fit on one row, and stack at full width
+                        // in the same order otherwise.
                         let font = TextStyle::Button.resolve(ui.style());
-                        let sizes = [CONTINUE, QUIT].map(|label| {
-                            ui.painter()
-                                .layout_no_wrap(label.into(), font.clone(), TEXT)
-                                .size()
-                                + 2.0 * padding
-                        });
-                        let row = sizes[0].x + sizes[1].x + ui.spacing().item_spacing.x;
+                        let row = [QUIT, CONTINUE]
+                            .map(|label| {
+                                ui.painter()
+                                    .layout_no_wrap(label.into(), font.clone(), TEXT)
+                                    .size()
+                                    .x
+                                    + 2.0 * ACTION_PADDING
+                            })
+                            .iter()
+                            .sum::<f32>()
+                            + ACTION_GAP;
                         let side_by_side = row <= ui.available_width();
-                        let rows = if side_by_side { 1.0 } else { 2.0 };
-                        let button = sizes[0].y.max(ui.spacing().interact_size.y);
+                        let actions = if side_by_side {
+                            ACTION_HEIGHT
+                        } else {
+                            2.0 * ACTION_HEIGHT + ACTION_GAP
+                        };
+                        let above_actions = 16.0;
                         // The text scrolls when the window is too short for
-                        // the whole dialog. The reserve counts about one
-                        // button row for the separator.
-                        let reserved = 2.0 * (PANEL_MARGIN + PANEL_PADDING)
-                            + (rows + 1.0) * (button + spacing);
+                        // the whole dialog.
+                        let reserved = 2.0 * PANEL_MARGIN
+                            + inset
+                            + above_actions
+                            + 2.0 * ui.spacing().item_spacing.y
+                            + actions;
                         egui::ScrollArea::vertical()
                             .max_height((backdrop.height() - reserved).max(30.0))
                             .show(ui, |ui| {
-                                // The text starts where the first button's
-                                // label does, inside the button's padding.
+                                ui.label(
+                                    RichText::new("Could Not Read config.toml")
+                                        .size(20.0)
+                                        .color(TEXT),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Continuing uses default settings and leaves the \
+                                         file as is until Softsink next saves settings, \
+                                         which replaces it.",
+                                    )
+                                    .color(MUTED),
+                                );
+                                ui.add_space(12.0);
                                 Frame::new()
-                                    .inner_margin(Margin::symmetric(padding.x as i8, 0))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new("Could Not Read config.toml")
-                                                .size(16.0)
-                                                .color(Color32::WHITE),
-                                        );
-                                        ui.label(
-                                            "Continuing uses default settings and leaves the \
-                                             file as is until Softsink next saves settings, \
-                                             which replaces it.",
-                                        );
-                                    });
-                                ui.add_space(spacing);
-                                Frame::new()
-                                    .fill(Color32::from_white_alpha(8))
-                                    .corner_radius(8)
-                                    .inner_margin(Margin::symmetric(padding.x as i8, 8))
+                                    .fill(Color32::from_black_alpha(70))
+                                    .corner_radius(10)
+                                    .inner_margin(Margin::symmetric(12, 10))
                                     .show(ui, |ui| {
                                         ui.set_min_width(ui.available_width());
                                         ui.label(
                                             RichText::new(error.path.to_string_lossy())
-                                                .small()
-                                                .color(WEAK),
+                                                .size(12.0)
+                                                .color(MUTED),
                                         );
-                                        ui.label(&error.detail);
+                                        ui.add_space(2.0);
+                                        ui.label(RichText::new(&error.detail).color(ERROR));
                                     });
                             });
-                        ui.separator();
-                        let layout = if side_by_side {
-                            egui::Layout::left_to_right(Align::Min)
+                        ui.add_space(above_actions);
+                        ui.spacing_mut().item_spacing = vec2(ACTION_GAP, ACTION_GAP);
+                        if side_by_side {
+                            ui.horizontal(|ui| {
+                                ui.add_space(ui.available_width() - row);
+                                let quit = action(ui, QUIT, false, 0.0).clicked();
+                                (action(ui, CONTINUE, true, 0.0).clicked(), quit)
+                            })
+                            .inner
                         } else {
-                            egui::Layout::top_down(Align::Min)
-                        };
-                        ui.with_layout(layout, |ui| {
-                            (ui.button(CONTINUE).clicked(), ui.button(QUIT).clicked())
-                        })
-                        .inner
+                            let width = ui.available_width();
+                            let quit = action(ui, QUIT, false, width).clicked();
+                            (action(ui, CONTINUE, true, width).clicked(), quit)
+                        }
                     })
                     .inner
             });
@@ -1590,6 +1625,45 @@ fn close_button(ui: &mut egui::Ui) -> egui::Response {
 
 fn section(ui: &mut egui::Ui, title: &str) {
     ui.label(RichText::new(title).small().color(WEAK));
+}
+
+/// Shows a filled dialog button at least `width` wide, in the accent when it
+/// is the `primary` action, and ringed while it has keyboard focus.
+fn action(ui: &mut egui::Ui, label: &str, primary: bool, width: f32) -> egui::Response {
+    let (fill, text) = if primary {
+        (ACCENT, ON_ACCENT)
+    } else {
+        (Color32::from_white_alpha(20), TEXT)
+    };
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding.x = ACTION_PADDING;
+        let widgets = &mut ui.visuals_mut().widgets;
+        for (state, fill) in [
+            (&mut widgets.inactive, fill),
+            (
+                &mut widgets.hovered,
+                fill.lerp_to_gamma(Color32::WHITE, 0.12),
+            ),
+            (
+                &mut widgets.active,
+                fill.lerp_to_gamma(Color32::BLACK, 0.12),
+            ),
+        ] {
+            state.weak_bg_fill = fill;
+            state.fg_stroke.color = text;
+        }
+        let response = ui.add(Button::new(label).min_size(vec2(width, ACTION_HEIGHT)));
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                response.rect.expand(2.0),
+                10,
+                Stroke::new(2.0, ACCENT),
+                StrokeKind::Outside,
+            );
+        }
+        response
+    })
+    .inner
 }
 
 fn overlay_frame() -> Frame {
@@ -2543,7 +2617,7 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         };
-        for (tabs, continued) in [(1, true), (2, false), (3, true)] {
+        for (tabs, continued) in [(1, false), (2, true), (3, false)] {
             let mut ui = blocked_ui();
             let ctx = egui::Context::default();
             let mut pass = |events| {
