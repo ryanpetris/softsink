@@ -9,6 +9,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
   validate:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -261,7 +264,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [validate, linux, arch, debian, windows, macos, android]
+    needs: [validate, test, linux, arch, debian, windows, macos, android]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
