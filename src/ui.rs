@@ -679,6 +679,7 @@ impl Ui {
                     .inner_margin(DIALOG_PADDING)
                     .show(ui, |ui| {
                         ui.set_width(width.max(0.0));
+                        ui.set_max_height((backdrop.height() - inset).max(0.0));
                         // The buttons sit side by side at the right edge when
                         // both labels fit on one row, and stack at full width
                         // in the same order otherwise.
@@ -703,13 +704,13 @@ impl Ui {
                         let above_actions = 16.0;
                         // The text scrolls when the window is too short for
                         // the whole dialog.
-                        let reserved = 2.0 * PANEL_MARGIN
-                            + inset
-                            + above_actions
-                            + 2.0 * ui.spacing().item_spacing.y
-                            + actions;
+                        let reserved =
+                            inset + above_actions + 2.0 * ui.spacing().item_spacing.y + actions;
+                        let height = (backdrop.height() - reserved).max(0.0);
+                        let details = (height - 2.0 * PANEL_MARGIN).max(30.0).min(height);
                         egui::ScrollArea::vertical()
-                            .max_height((backdrop.height() - reserved).max(30.0))
+                            .max_height(details)
+                            .min_scrolled_height(0.0)
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new("Could Not Read config.toml")
@@ -906,8 +907,10 @@ impl Ui {
         audio: &Audio,
         geometry: Option<Geometry>,
     ) -> Rect {
-        // The menus take the panel's card in place of egui's menu style.
-        let config = MenuConfig::new().style(menu_style);
+        // An inside click can be a scrollbar click. Choices close their own menu.
+        let config = MenuConfig::new()
+            .style(menu_style)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside);
         egui::MenuBar::new()
             .style(|_: &mut egui::Style| {})
             .config(config)
@@ -933,11 +936,7 @@ impl Ui {
                         self.orientations(ui, MENU_WIDTH);
                     });
                 });
-                // The options menu stays open so several options can change in one visit.
-                let config =
-                    MenuConfig::find(ui).close_behavior(PopupCloseBehavior::CloseOnClickOutside);
-                let button = MenuButton::from_button(glyph_button(icon::GEAR_SIX, false));
-                menu_button(ui, button.config(config), |ui| {
+                icon_menu(ui, icon::GEAR_SIX, |ui| {
                     ui.set_min_width(MENU_WIDTH);
                     self.options(ui, audio);
                 });
@@ -1117,6 +1116,7 @@ impl Ui {
         for source in &self.status.devices {
             let current = self.status.device.as_ref() == Some(source);
             if ui.add(choice(current, &source.name).truncate()).clicked() {
+                close_menu(ui);
                 if !current {
                     let _ = self.commands.send(Command::Device(source.clone()));
                 }
@@ -1250,6 +1250,7 @@ impl Ui {
                 let mut picked = None;
                 for (index, label) in labels.iter().enumerate() {
                     if ui.add(choice(selected == Some(index), label)).clicked() {
+                        close_menu(ui);
                         picked = Some(index);
                     }
                 }
@@ -1271,6 +1272,7 @@ impl Ui {
             .is_some()
             && ui.button("Reset Zoom").clicked()
         {
+            close_menu(ui);
             self.view = View::default();
         }
     }
@@ -1296,6 +1298,7 @@ impl Ui {
                 .iter()
                 .position(|&rotation| rotation == orientation.rotation);
             if let Some(index) = segments(ui, &rotations, selected, width) {
+                close_menu(ui);
                 orientation.rotation = Rotation::ALL[index];
             }
             ui.horizontal(|ui| {
@@ -1306,6 +1309,7 @@ impl Ui {
                         .add(Button::new(label).selected(*flipped).min_size(size))
                         .clicked()
                     {
+                        close_menu(ui);
                         *flipped = !*flipped;
                     }
                 }
@@ -1331,18 +1335,24 @@ impl Ui {
     fn mode_menu(&mut self, ui: &mut egui::Ui) {
         ui.set_min_width(MENU_WIDTH);
         let current = self.status.mode;
+        let spacing = ui.spacing();
+        let row_height = spacing
+            .interact_size
+            .y
+            .max(ui.text_style_height(&TextStyle::Button) + 2.0 * spacing.button_padding.y);
+        let hover_margin = spacing.item_spacing / 2.0;
+        let pointer = ui.ctx().pointer_hover_pos();
         for size in sizes(&self.status.modes) {
             let selected = current.is_some_and(|mode| [mode.width, mode.height] == size);
             let button = Button::selectable(selected, format!("{}x{}", size[0], size[1]))
                 .right_text(SubMenuButton::arrow_atom(None));
-            // egui opens a submenu whenever the pointer is over its row, even
-            // where the menu has scrolled the row out of view, so a hidden row
-            // opens nothing.
-            let row = Rect::from_min_size(
-                ui.cursor().min,
-                vec2(ui.available_width(), ui.spacing().interact_size.y),
-            );
-            if !ui.is_rect_visible(row) {
+            // egui tests submenu hover against the full row, even where the
+            // scroll area clips it.
+            let row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), row_height));
+            let clipped_hover = pointer.is_some_and(|pos| {
+                row.expand2(hover_margin).contains(pos) && !ui.clip_rect().contains(pos)
+            });
+            if clipped_hover || !ui.is_rect_visible(row) {
                 ui.add(button);
                 continue;
             }
@@ -1421,8 +1431,11 @@ impl Ui {
                         let button = Button::new(fps.to_string())
                             .selected(current == Some(mode))
                             .min_size(vec2(CELL_WIDTH, 0.0));
-                        if ui.add(button).clicked()
-                            && current != Some(mode)
+                        if !ui.add(button).clicked() {
+                            continue;
+                        }
+                        close_menu(ui);
+                        if current != Some(mode)
                             && let Some(source) = &self.status.device
                         {
                             let _ = self.commands.send(Command::Mode(source.clone(), mode));
@@ -1644,22 +1657,8 @@ fn icon_button(ui: &mut egui::Ui, glyph: &str, selected: bool) -> egui::Response
 /// Shows an icon button that opens a menu of `contents` and returns whether
 /// the menu is open.
 fn icon_menu(ui: &mut egui::Ui, glyph: &str, contents: impl FnOnce(&mut egui::Ui)) -> bool {
-    menu_button(
-        ui,
-        MenuButton::from_button(glyph_button(glyph, false)),
-        contents,
-    )
-}
-
-/// Shows `button` with its menu of `contents` hanging below it and returns
-/// whether the menu is open.
-fn menu_button(
-    ui: &mut egui::Ui,
-    button: MenuButton,
-    contents: impl FnOnce(&mut egui::Ui),
-) -> bool {
     let id = ui.next_auto_id();
-    button
+    MenuButton::from_button(glyph_button(glyph, false))
         .ui(ui, |ui| {
             let top = ui
                 .ctx()
@@ -1671,13 +1670,20 @@ fn menu_button(
         .is_some()
 }
 
+fn close_menu(ui: &egui::Ui) {
+    if egui::containers::menu::is_in_menu(ui) {
+        ui.close_kind(egui::UiKind::Menu);
+    }
+}
+
 /// Shows `contents` in a menu whose frame starts at `top` and scrolls where it
 /// would pass the bottom of the window.
 fn scroll_menu(ui: &mut egui::Ui, top: f32, contents: impl FnOnce(&mut egui::Ui)) {
     let frame = Frame::popup(ui.style()).total_margin().sum().y;
     let bottom = ui.ctx().content_rect().bottom() - PANEL_MARGIN;
+    // The popup inherits its previous size, which can be shorter than the window.
+    ui.set_max_height((bottom - top - frame).max(ROW_HEIGHT));
     egui::ScrollArea::vertical()
-        .max_height((bottom - top - frame).max(ROW_HEIGHT))
         .min_scrolled_height(0.0)
         .show(ui, contents);
 }
@@ -1792,7 +1798,10 @@ fn segments(
             let spare = width - 2.0 * f32::from(TRAY_MARGIN) - gaps - widths.iter().sum::<f32>();
             let extra = (spare / labels.len() as f32).max(0.0);
             let height = ROW_HEIGHT - 2.0 * f32::from(TRAY_MARGIN);
-            ui.horizontal(|ui| {
+            let inner_width = width - 2.0 * f32::from(TRAY_MARGIN);
+            ui.set_min_width(inner_width);
+            let layout = egui::Layout::left_to_right(Align::Center).with_main_wrap(spare < 0.0);
+            ui.allocate_ui_with_layout(vec2(inner_width, height), layout, |ui| {
                 for (index, (label, width)) in labels.iter().zip(widths).enumerate() {
                     let segment = Button::selectable(selected == Some(index), *label)
                         .min_size(vec2(width + extra, height));
@@ -1864,6 +1873,8 @@ fn card_frame() -> Frame {
 fn menu_style(style: &mut egui::Style) {
     style.visuals.window_fill = RAISED;
     style.visuals.window_stroke = HAIRLINE;
+    // Keep the scrollbar track outside the submenu rows' hover targets.
+    style.spacing.scroll.floating = false;
 }
 
 fn overlay_frame() -> Frame {
@@ -2740,19 +2751,89 @@ mod tests {
     }
 
     #[test]
+    fn open_menu_grows_when_items_or_window_height_increase() {
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let menu_height = |height, rows| {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, height));
+            let mut popup = Id::NULL;
+            for _ in 0..2 {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |root| {
+                        popup = root.next_auto_id().with("popup");
+                        if !Popup::is_id_open(&ctx, popup) {
+                            Popup::open_id(&ctx, popup);
+                        }
+                        assert!(icon_menu(root, icon::ARROW_SQUARE_IN, |ui| {
+                            for index in 0..rows {
+                                ui.label(format!("Source {index}"));
+                            }
+                        }));
+                    },
+                )
+                .drop_without_applying_deltas();
+            }
+            let rect = ctx.memory(|memory| memory.area_rect(popup)).unwrap();
+            assert!(screen.contains_rect(rect), "{rect:?} in {screen:?}");
+            rect.height()
+        };
+        let one = menu_height(360.0, 1);
+        let many = menu_height(360.0, 40);
+        let taller = menu_height(720.0, 40);
+        assert!(many > one * 3.0, "{one} -> {many}");
+        assert!(taller > many * 1.5, "{many} -> {taller}");
+    }
+
+    #[test]
+    fn trays_wrap_only_when_their_labels_need_more_room() {
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let width = PANEL_WIDTH - 2.0 * PANEL_PADDING;
+            let rotations = Rotation::ALL.map(Rotation::label);
+            for (labels, wraps) in [
+                (&["Fit", "Fill 800%", "Stretch", "Integer", "1:1"][..], true),
+                (&["Fit", "Fill", "Stretch", "Integer", "1:1"][..], false),
+                (&rotations[..], false),
+            ] {
+                let rect = ui
+                    .scope(|ui| segments(ui, labels, Some(1), width))
+                    .response
+                    .rect;
+                assert!((rect.width() - width).abs() <= 1.0, "{labels:?}: {rect:?}");
+                assert_eq!(
+                    rect.height() > ROW_HEIGHT + 1.0,
+                    wraps,
+                    "{labels:?}: {rect:?}"
+                );
+            }
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
     fn settings_error_starts_centred_under_the_header_at_any_size() {
         let mut ui = blocked_ui();
         let ctx = egui::Context::default();
         theme(&ctx);
-        for size in [vec2(1280.0, 900.0), vec2(640.0, 360.0), vec2(1280.0, 900.0)] {
+        for (size, top) in [
+            (vec2(1280.0, 900.0), HEADER_HEIGHT),
+            (vec2(640.0, 360.0), HEADER_HEIGHT),
+            (vec2(240.0, 180.0), 0.0),
+            (vec2(1280.0, 900.0), HEADER_HEIGHT),
+        ] {
             let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
-            let backdrop = screen.with_min_y(HEADER_HEIGHT);
+            let backdrop = screen.with_min_y(top);
             ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     ..Default::default()
                 },
-                |root| ui.settings_error(root.ctx(), HEADER_HEIGHT),
+                |root| ui.settings_error(root.ctx(), top),
             )
             .drop_without_applying_deltas();
             let dialog = ctx
