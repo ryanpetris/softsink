@@ -74,8 +74,8 @@ pub struct Status {
 }
 
 impl Status {
-    fn publish(&self, proxy: &EventLoopProxy<Event>) -> bool {
-        proxy.send_event(Event::Status(self.clone())).is_ok()
+    fn publish(&self, send: &dyn Fn(Event) -> bool) -> bool {
+        send(Event::Status(self.clone()))
     }
 }
 
@@ -149,20 +149,46 @@ fn candidates(devices: &[Source], preferred: Option<&Source>, failed: &[Source])
     candidates
 }
 
-/// The saved mode while the device still lists it, or else the automatic
-/// choice among the listed modes other than `failed`, a picked mode that
-/// could not start.
-fn requested_mode(listed: &[Mode], saved: Option<Mode>, failed: Option<Mode>) -> Option<Mode> {
-    saved
-        .filter(|mode| mode.valid_interval() && listed.contains(mode))
-        .or_else(|| choose_mode(listed.iter().copied().filter(|&mode| Some(mode) != failed)))
+#[derive(Default)]
+struct ModeAttempts {
+    failed_pick: Option<Mode>,
+    remaining: Option<Vec<Mode>>,
+    requested: Option<Mode>,
+    manual: bool,
 }
 
-/// One attempt to stream a source: the picked mode it leaves out of the
-/// automatic choice, and the picked mode it requested, if any.
-struct Attempt {
-    failed: Option<Mode>,
-    manual: Option<Mode>,
+impl ModeAttempts {
+    fn select(&mut self, listed: &[Mode], saved: Option<Mode>) -> Option<Mode> {
+        // Bound retries to the modes on the first open, even if the list changes.
+        let remaining = self.remaining.get_or_insert_with(|| {
+            listed
+                .iter()
+                .copied()
+                .filter(|mode| mode.valid_interval() && Some(*mode) != self.failed_pick)
+                .collect()
+        });
+        let saved = saved.filter(|mode| mode.valid_interval() && listed.contains(mode));
+        self.requested = saved.or_else(|| {
+            loop {
+                let mode = choose_mode(remaining.iter().copied())?;
+                if listed.contains(&mode) {
+                    return Some(mode);
+                }
+                remaining.retain(|candidate| *candidate != mode);
+            }
+        });
+        self.manual = saved.is_some();
+        remaining.retain(|mode| Some(*mode) != self.requested);
+        self.requested
+    }
+
+    fn can_retry(&self) -> bool {
+        self.requested.is_some()
+            && self
+                .remaining
+                .as_ref()
+                .is_some_and(|modes| !modes.is_empty())
+    }
 }
 
 enum Next {
@@ -184,48 +210,82 @@ pub fn run(
     proxy: EventLoopProxy<Event>,
     commands: Receiver<Command>,
     last_source: Option<String>,
+    picked: BTreeMap<String, Mode>,
+) {
+    let send = |event| proxy.send_event(event).is_ok();
+    capture(
+        &inbox,
+        &commands,
+        last_source.as_deref(),
+        picked,
+        platform_capture::devices,
+        &send,
+        |source, status, picked, attempt| {
+            stream(source, status, picked, &inbox, &send, &commands, attempt)
+        },
+    );
+}
+
+fn capture(
+    inbox: &Mutex<Inbox>,
+    commands: &Receiver<Command>,
+    last_source: Option<&str>,
     mut picked: BTreeMap<String, Mode>,
+    scan: impl Fn() -> Vec<Source>,
+    send: &dyn Fn(Event) -> bool,
+    mut stream: impl FnMut(
+        &Source,
+        &mut Status,
+        &mut BTreeMap<String, Mode>,
+        &mut ModeAttempts,
+    ) -> io::Result<Next>,
 ) {
     #[cfg(target_os = "android")]
-    if !await_resume(&commands) {
+    if !await_resume(commands) {
         return;
     }
     let mut status = Status {
-        devices: platform_capture::devices(),
+        devices: scan(),
         ..Default::default()
     };
     let mut preferred = status
         .devices
         .iter()
-        .find(|source| Some(source.name.as_str()) == last_source.as_deref())
+        .find(|source| Some(source.name.as_str()) == last_source)
         .cloned();
     let mut failed = Vec::new();
     // A picked mode that failed to start, kept out of the automatic choice
     // for its source until the user chooses again or the source fails
     // outright, so a fallback that later restarts does not land on it.
     let mut failed_mode: Option<(Source, Mode)> = None;
+    let mut retry = None;
     let mut idle = None;
     loop {
-        if let Some(source) = candidates(&status.devices, preferred.as_ref(), &failed)
-            .into_iter()
-            .next()
-        {
-            let mut attempt = Attempt {
-                failed: failed_mode
+        let next = retry.take().or_else(|| {
+            let source = candidates(&status.devices, preferred.as_ref(), &failed)
+                .into_iter()
+                .next()?;
+            let attempts = ModeAttempts {
+                failed_pick: failed_mode
                     .as_ref()
                     .filter(|(failed, _)| *failed == source)
                     .map(|&(_, mode)| mode),
-                manual: None,
+                ..Default::default()
             };
-            let result = stream(
-                &source,
-                &mut status,
-                &mut picked,
-                &inbox,
-                &proxy,
-                &commands,
-                &mut attempt,
-            );
+            Some((source, attempts))
+        });
+        if let Some((source, mut attempts)) = next {
+            attempts.requested = None;
+            let result = if let Some(next) =
+                poll_commands(commands, &source, &mut status, &mut picked, send)
+            {
+                Ok(next)
+            } else if !status.devices.contains(&source) {
+                failed_mode.take_if(|(failed, _)| *failed == source);
+                continue;
+            } else {
+                stream(&source, &mut status, &mut picked, &mut attempts)
+            };
             if status.device.take().is_some() {
                 idle = None;
             }
@@ -245,16 +305,16 @@ pub fn run(
                 Ok(Next::Exit) => return,
                 #[cfg(target_os = "android")]
                 Ok(Next::Suspend) => {
-                    if !await_resume(&commands) {
+                    if !await_resume(commands) {
                         return;
                     }
                     preferred = Some(source);
-                    status.devices = platform_capture::devices();
+                    status.devices = scan();
                     failed.clear();
                 }
                 Err(error) => {
                     eprintln!("Capture failed for {}: {error}", source.name);
-                    status.devices = platform_capture::devices();
+                    status.devices = scan();
                     if was_running {
                         // An unplugged source starts over with every mode.
                         if !status.devices.contains(&source) {
@@ -266,20 +326,22 @@ pub fn run(
                     }
                     // A source that is no longer listed was unplugged, which
                     // says nothing about its mode.
-                    if let Some(mode) = attempt.manual
-                        && picked.get(&source.name) == Some(&mode)
-                        && status.devices.contains(&source)
+                    if status.devices.contains(&source)
+                        && error.kind() != io::ErrorKind::ResourceBusy
                     {
-                        picked.remove(&source.name);
-                        if proxy
-                            .send_event(Event::ModeFailed(source.name.clone(), mode))
-                            .is_err()
+                        if let Some(mode) = attempts.requested.filter(|_| attempts.manual)
+                            && picked.get(&source.name) == Some(&mode)
                         {
-                            return;
+                            picked.remove(&source.name);
+                            if !send(Event::ModeFailed(source.name.clone(), mode)) {
+                                return;
+                            }
+                            if attempts.can_retry() {
+                                failed_mode = Some((source.clone(), mode));
+                            }
                         }
-                        if requested_mode(&status.modes, None, Some(mode)).is_some() {
-                            failed_mode = Some((source.clone(), mode));
-                            preferred = Some(source);
+                        if attempts.can_retry() {
+                            retry = Some((source, attempts));
                             continue;
                         }
                     }
@@ -292,7 +354,7 @@ pub fn run(
         }
         status.modes.clear();
         if idle.as_ref() != Some(&status) {
-            if !status.publish(&proxy) {
+            if !status.publish(send) {
                 return;
             }
             idle = Some(status.clone());
@@ -301,19 +363,55 @@ pub fn run(
         match commands.recv_timeout(Duration::from_secs(1)) {
             #[cfg(target_os = "android")]
             Ok(Command::Active(active)) => {
-                if !active && !await_resume(&commands) {
+                if !active && !await_resume(commands) {
                     return;
                 }
-                status.devices = platform_capture::devices();
+                status.devices = scan();
             }
             Ok(Command::Sources(sources)) => status.devices = sources,
             Ok(Command::Device(source)) => preferred = Some(source),
             Ok(Command::Mode(source, mode)) => {
                 picked.insert(source.name, mode);
             }
-            Err(RecvTimeoutError::Timeout) => status.devices = platform_capture::devices(),
+            Err(RecvTimeoutError::Timeout) => status.devices = scan(),
             Err(RecvTimeoutError::Disconnected) => return,
         };
+    }
+}
+
+fn poll_commands(
+    commands: &Receiver<Command>,
+    current: &Source,
+    status: &mut Status,
+    picked: &mut BTreeMap<String, Mode>,
+    send: &dyn Fn(Event) -> bool,
+) -> Option<Next> {
+    loop {
+        match commands.try_recv() {
+            #[cfg(target_os = "android")]
+            Ok(Command::Active(false)) => return Some(Next::Suspend),
+            Ok(Command::Device(next))
+                if status.device.as_ref() != Some(&next) && status.devices.contains(&next) =>
+            {
+                return Some(Next::Device(next));
+            }
+            Ok(Command::Mode(source, mode)) => {
+                let selected = *current == source;
+                picked.insert(source.name.clone(), mode);
+                if selected && status.mode != Some(mode) {
+                    return Some(Next::Device(source));
+                }
+            }
+            Ok(Command::Sources(sources)) if sources != status.devices => {
+                status.devices = sources;
+                if status.device.is_some() && !status.publish(send) {
+                    return Some(Next::Exit);
+                }
+            }
+            Err(TryRecvError::Disconnected) => return Some(Next::Exit),
+            Err(TryRecvError::Empty) => return None,
+            _ => {}
+        }
     }
 }
 
@@ -322,9 +420,9 @@ fn stream(
     status: &mut Status,
     picked: &mut BTreeMap<String, Mode>,
     inbox: &Mutex<Inbox>,
-    proxy: &EventLoopProxy<Event>,
+    send: &dyn Fn(Event) -> bool,
     commands: &Receiver<Command>,
-    attempt: &mut Attempt,
+    attempts: &mut ModeAttempts,
 ) -> io::Result<Next> {
     #[cfg(target_os = "android")]
     if !crate::platform::foreground() {
@@ -333,9 +431,9 @@ fn stream(
     let device = platform_capture::open(source)?;
     status.modes = device.modes()?;
     let saved = picked.get(&source.name).copied();
-    let requested = requested_mode(&status.modes, saved, attempt.failed)
+    let requested = attempts
+        .select(&status.modes, saved)
         .ok_or_else(|| io::Error::other("Device has no usable modes"))?;
-    attempt.manual = saved.filter(|&saved| saved == requested);
     let stream = device.start(requested)?;
     #[cfg(not(target_os = "android"))]
     let mut stream = stream;
@@ -353,35 +451,14 @@ fn stream(
             None
         };
         status.device = Some(source.clone());
-        if !status.publish(proxy) {
+        if !status.publish(send) {
             return Ok(Next::Exit);
         }
         let mut jpeg = Vec::new();
         let mut bytes = Vec::new();
         loop {
-            match commands.try_recv() {
-                #[cfg(target_os = "android")]
-                Ok(Command::Active(false)) => return Ok(Next::Suspend),
-                Ok(Command::Device(next))
-                    if status.device.as_ref() != Some(&next) && status.devices.contains(&next) =>
-                {
-                    return Ok(Next::Device(next));
-                }
-                Ok(Command::Mode(source, mode)) => {
-                    let selected = status.device.as_ref() == Some(&source);
-                    picked.insert(source.name.clone(), mode);
-                    if selected && status.mode != Some(mode) {
-                        return Ok(Next::Device(source));
-                    }
-                }
-                Ok(Command::Sources(sources)) if sources != status.devices => {
-                    status.devices = sources;
-                    if !status.publish(proxy) {
-                        return Ok(Next::Exit);
-                    }
-                }
-                Err(TryRecvError::Disconnected) => return Ok(Next::Exit),
-                _ => {}
+            if let Some(next) = poll_commands(commands, source, status, picked, send) {
+                return Ok(next);
             }
             let compressed = decoder.is_some();
             let destination = {
@@ -419,28 +496,37 @@ fn stream(
             };
             if status.mode.is_none() {
                 status.mode = Some(mode);
-                if !status.publish(proxy) {
+                if !status.publish(send) {
                     return Ok(Next::Exit);
                 }
             }
             let previous = inbox.lock().unwrap().latest.replace(frame);
             let wake = previous.is_none();
             bytes = previous.map_or_else(Vec::new, |frame| frame.bytes);
-            if wake && proxy.send_event(Event::Frame).is_err() {
+            if wake && !send(Event::Frame) {
                 return Ok(Next::Exit);
             }
         }
     })();
-    let stop = stream.stop();
-    #[cfg(target_os = "android")]
-    if matches!(result, Ok(Next::Suspend)) {
-        return result;
+    finish_stream(source, result, stream.stop())
+}
+
+fn finish_stream(
+    source: &Source,
+    result: io::Result<Next>,
+    stop: io::Result<()>,
+) -> io::Result<Next> {
+    if let Err(error) = stop {
+        eprintln!("Cannot stop capture for {}: {error}", source.name);
     }
-    result.and_then(|command| stop.map(|()| command))
+    result
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::sync::mpsc;
+
     use super::*;
 
     fn mode(pixel: PixelFormat, width: u32, height: u32, num: u32, den: u32) -> Mode {
@@ -453,6 +539,20 @@ mod tests {
                 denominator: den,
             },
         }
+    }
+
+    fn source(name: &str) -> Source {
+        Source {
+            id: name.to_owned(),
+            name: name.to_owned(),
+        }
+    }
+
+    fn commands() -> (Sender<Command>, Receiver<Command>) {
+        let (sender, receiver) = mpsc::channel();
+        #[cfg(target_os = "android")]
+        sender.send(Command::Active(true)).unwrap();
+        (sender, receiver)
     }
 
     #[test]
@@ -502,10 +602,6 @@ mod tests {
 
     #[test]
     fn recovery_candidates_follow_scan_order_after_any_retry() {
-        let source = |name: &str| Source {
-            id: name.to_owned(),
-            name: name.to_owned(),
-        };
         let a = source("A");
         let b = source("B");
         let c = source("C");
@@ -524,21 +620,182 @@ mod tests {
         let automatic = mode(PixelFormat::Nv12, 1920, 1080, 1, 60);
         let manual = mode(PixelFormat::Mjpeg, 1280, 720, 1, 30);
         assert_eq!(
-            requested_mode(&[automatic, manual], Some(manual), None),
+            ModeAttempts::default().select(&[automatic, manual], Some(manual)),
             Some(manual)
         );
         assert_eq!(
-            requested_mode(&[automatic], Some(manual), None),
+            ModeAttempts::default().select(&[automatic], Some(manual)),
             Some(automatic)
         );
     }
 
     #[test]
-    fn a_failed_pick_is_left_out_of_the_automatic_choice() {
-        let hd = mode(PixelFormat::Nv12, 1920, 1080, 1, 30);
-        let fast = mode(PixelFormat::Nv12, 1280, 720, 1, 60);
-        assert_eq!(requested_mode(&[hd, fast], None, None), Some(hd));
-        assert_eq!(requested_mode(&[hd, fast], None, Some(hd)), Some(fast));
-        assert_eq!(requested_mode(&[hd], None, Some(hd)), None);
+    fn automatic_fallback_tries_distinct_modes_on_the_preferred_source() {
+        let card = source("Card");
+        let other = source("Other");
+        let fast = mode(PixelFormat::Nv12, 1920, 1080, 1, 60);
+        let slow = mode(PixelFormat::Nv12, 1920, 1080, 1, 30);
+        let smaller = mode(PixelFormat::Nv12, 1280, 720, 1, 120);
+        let (_sender, receiver) = commands();
+        let mut expected = [fast, slow].into_iter();
+        capture(
+            &Mutex::default(),
+            &receiver,
+            Some(&card.name),
+            BTreeMap::new(),
+            || vec![other.clone(), card.clone()],
+            &|_| panic!("unexpected capture event"),
+            |source, status, _, attempt| {
+                assert_eq!(source, &card);
+                status.modes = vec![fast, slow, smaller, fast];
+                let mode = attempt.select(&status.modes, None).unwrap();
+                assert_eq!(mode, expected.next().unwrap());
+                if mode == fast {
+                    Err(io::Error::other("USB bandwidth unavailable"))
+                } else {
+                    Ok(Next::Exit)
+                }
+            },
+        );
+        assert_eq!(expected.next(), None);
+    }
+
+    #[test]
+    fn exhausted_source_yields_to_next_source_even_as_its_mode_list_changes() {
+        let card = source("Card");
+        let other = source("Other");
+        let fast = mode(PixelFormat::Nv12, 1920, 1080, 1, 60);
+        let slow = mode(PixelFormat::Nv12, 1920, 1080, 1, 30);
+        let added = mode(PixelFormat::Nv12, 1920, 1080, 1, 120);
+        let (_sender, receiver) = commands();
+        let mut expected = [(&card, fast), (&card, slow), (&other, fast)].into_iter();
+        capture(
+            &Mutex::default(),
+            &receiver,
+            None,
+            BTreeMap::new(),
+            || vec![card.clone(), other.clone()],
+            &|_| panic!("unexpected capture event"),
+            |source, status, _, attempt| {
+                let (expected_source, expected_mode) = expected.next().unwrap();
+                assert_eq!(source, expected_source);
+                status.modes = if expected_mode == slow {
+                    vec![fast, slow, added]
+                } else {
+                    vec![fast, slow, fast]
+                };
+                assert_eq!(attempt.select(&status.modes, None), Some(expected_mode));
+                if source == &card {
+                    Err(io::Error::other("mode failed"))
+                } else {
+                    Ok(Next::Exit)
+                }
+            },
+        );
+        assert_eq!(expected.next(), None);
+    }
+
+    #[test]
+    fn failed_saved_mode_is_forgotten_once_and_skipped_on_recovery() {
+        let card = source("Card");
+        let manual = mode(PixelFormat::Nv12, 1920, 1080, 1, 50);
+        let fast = mode(PixelFormat::Nv12, 1920, 1080, 1, 60);
+        let slow = mode(PixelFormat::Nv12, 1920, 1080, 1, 30);
+        let (_sender, receiver) = commands();
+        let failures = RefCell::new(Vec::new());
+        let mut expected = [manual, fast, slow, fast, slow].into_iter();
+        capture(
+            &Mutex::default(),
+            &receiver,
+            None,
+            BTreeMap::from([(card.name.clone(), manual)]),
+            || vec![card.clone()],
+            &|event| {
+                let Event::ModeFailed(name, mode) = event else {
+                    panic!("unexpected capture event");
+                };
+                failures.borrow_mut().push((name, mode));
+                true
+            },
+            |source, status, picked, attempt| {
+                status.modes = vec![manual, fast, slow];
+                let saved = picked.get(&source.name).copied();
+                let requested = attempt.select(&status.modes, saved).unwrap();
+                assert_eq!(requested, expected.next().unwrap());
+                assert_eq!(saved, (requested == manual).then_some(manual));
+                if expected.as_slice().is_empty() {
+                    return Ok(Next::Exit);
+                }
+                if requested == slow {
+                    status.device = Some(source.clone());
+                    status.mode = Some(slow);
+                }
+                Err(io::Error::other("capture failed"))
+            },
+        );
+        assert_eq!(expected.next(), None);
+        assert_eq!(failures.into_inner(), [(card.name.clone(), manual)]);
+    }
+
+    #[test]
+    fn queued_rescan_removes_source_before_its_next_mode() {
+        let card = source("Card");
+        let other = source("Other");
+        let fast = mode(PixelFormat::Nv12, 1920, 1080, 1, 60);
+        let slow = mode(PixelFormat::Nv12, 1920, 1080, 1, 30);
+        let (sender, receiver) = commands();
+        let mut expected = [&card, &other].into_iter();
+        capture(
+            &Mutex::default(),
+            &receiver,
+            None,
+            BTreeMap::new(),
+            || vec![card.clone(), other.clone()],
+            &|_| panic!("unexpected capture event"),
+            |source, status, _, attempt| {
+                assert_eq!(source, expected.next().unwrap());
+                status.modes = vec![fast, slow];
+                assert_eq!(attempt.select(&status.modes, None), Some(fast));
+                if source == &card {
+                    sender.send(Command::Sources(vec![other.clone()])).unwrap();
+                    Err(io::Error::other("mode failed"))
+                } else {
+                    assert_eq!(status.devices.as_slice(), std::slice::from_ref(&other));
+                    Ok(Next::Exit)
+                }
+            },
+        );
+        assert_eq!(expected.next(), None);
+    }
+
+    #[test]
+    fn selected_source_wins_after_teardown_error() {
+        let card = source("Card");
+        let other = source("Other");
+        let active = mode(PixelFormat::Nv12, 1920, 1080, 1, 60);
+        let (sender, receiver) = commands();
+        let mut expected = [&card, &other].into_iter();
+        let send = |_: Event| panic!("unexpected capture event");
+        capture(
+            &Mutex::default(),
+            &receiver,
+            None,
+            BTreeMap::new(),
+            || vec![card.clone(), other.clone()],
+            &send,
+            |source, status, picked, _| {
+                assert_eq!(source, expected.next().unwrap());
+                if source == &card {
+                    status.device = Some(card.clone());
+                    status.mode = Some(active);
+                    sender.send(Command::Device(other.clone())).unwrap();
+                    let next = poll_commands(&receiver, source, status, picked, &send).unwrap();
+                    finish_stream(source, Ok(next), Err(io::Error::other("stop failed")))
+                } else {
+                    Ok(Next::Exit)
+                }
+            },
+        );
+        assert_eq!(expected.next(), None);
     }
 }

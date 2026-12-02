@@ -99,6 +99,7 @@ objc2-av-foundation = { version = "0.3", default-features = false, features = [
     "AVCaptureOutputBase",
     "AVCaptureSession",
     "AVCaptureVideoDataOutput",
+    "AVError",
     "AVMediaFormat",
 ] }
 objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }

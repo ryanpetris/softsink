@@ -1608,10 +1608,13 @@ fn rate(mode: Mode) -> f64 {
     (mode.fps() * 100.0).round() / 100.0
 }
 
-/// Frame sizes, largest first.
+/// Frame sizes, largest first. Sizes of equal area sort by their dimensions,
+/// which puts repeats side by side for `dedup`.
 fn sizes(modes: &[Mode]) -> Vec<[u32; 2]> {
     let mut sizes: Vec<_> = modes.iter().map(|mode| [mode.width, mode.height]).collect();
-    sizes.sort_by_key(|&[width, height]| std::cmp::Reverse(u64::from(width) * u64::from(height)));
+    sizes.sort_by_key(|&[width, height]| {
+        std::cmp::Reverse((u64::from(width) * u64::from(height), width, height))
+    });
     sizes.dedup();
     sizes
 }
@@ -3090,6 +3093,32 @@ mod tests {
         ];
         assert_eq!(formats(&modes, [100, 100]), vec![Nv12, Mjpeg]);
         assert_eq!(formats(&modes, [200, 100]), vec![Yuyv]);
+    }
+
+    #[test]
+    fn interleaved_sizes_of_equal_area_are_listed_once() {
+        use crate::decode::PixelFormat::{Mjpeg, Nv12};
+        let mode = |pixel, [width, height]: [u32; 2]| Mode {
+            pixel,
+            width,
+            height,
+            interval: ModeInterval {
+                numerator: 1,
+                denominator: 60,
+            },
+        };
+        let (landscape, portrait) = ([1920, 1080], [1080, 1920]);
+        let modes = [
+            mode(Nv12, landscape),
+            mode(Nv12, portrait),
+            mode(Mjpeg, landscape),
+            mode(Mjpeg, portrait),
+            mode(Mjpeg, [3840, 2160]),
+        ];
+        assert_eq!(sizes(&modes), vec![[3840, 2160], landscape, portrait]);
+        for size in [landscape, portrait] {
+            assert_eq!(formats(&modes, size), vec![Nv12, Mjpeg]);
+        }
     }
 
     #[test]

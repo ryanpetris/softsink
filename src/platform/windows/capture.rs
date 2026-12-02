@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{ERROR_BUSY, ERROR_SHARING_VIOLATION};
 use windows::Win32::Media::MediaFoundation::{self as mf, *};
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -171,7 +172,7 @@ impl Device {
                     raw_layout(&media_type, mode).ok()?;
                     Some(Ok((mode, media_type.clone())))
                 }),
-                Err(error) => [Some(Err(error.into())), None],
+                Err(error) => [Some(Err(capture_error(error))), None],
             })
             .flatten()
     }
@@ -197,7 +198,9 @@ impl Device {
         let reader = self.reader.cast::<IMFSourceReaderEx>()?;
         unsafe {
             native.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
-            reader.SetNativeMediaType(VIDEO, &native)?;
+            reader
+                .SetNativeMediaType(VIDEO, &native)
+                .map_err(capture_error)?;
         }
         let (mode, color, raw_layout) = self.format()?;
         Ok(Stream {
@@ -210,7 +213,8 @@ impl Device {
     }
 
     fn format(&self) -> io::Result<(Mode, Color, Option<Layout>)> {
-        let media_type = unsafe { self.reader.GetCurrentMediaType(VIDEO) }?;
+        let media_type =
+            unsafe { self.reader.GetCurrentMediaType(VIDEO) }.map_err(capture_error)?;
         let mode = mode(&media_type, &MF_MT_FRAME_RATE)
             .ok_or_else(|| io::Error::other("Unsupported capture mode"))?;
         Ok((
@@ -320,6 +324,18 @@ struct Sample {
 
 type ReadResult = io::Result<Sample>;
 
+fn capture_error(error: windows::core::Error) -> io::Error {
+    let code = error.code();
+    if code == MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED
+        || code == HRESULT::from_win32(ERROR_BUSY.0)
+        || code == HRESULT::from_win32(ERROR_SHARING_VIOLATION.0)
+    {
+        io::Error::new(io::ErrorKind::ResourceBusy, error)
+    } else {
+        error.into()
+    }
+}
+
 #[implement(IMFSourceReaderCallback)]
 struct ReaderCallback(Sender<ReadResult>);
 
@@ -334,7 +350,7 @@ impl IMFSourceReaderCallback_Impl for ReaderCallback_Impl {
     ) -> windows::core::Result<()> {
         let arrived = monotonic_now();
         let result = (|| {
-            status.ok()?;
+            status.ok().map_err(capture_error)?;
             if flags & (MF_SOURCE_READERF_ERROR.0 | MF_SOURCE_READERF_ENDOFSTREAM.0) as u32 != 0 {
                 return Err(io::Error::other("Capture stream ended"));
             }
@@ -357,19 +373,17 @@ impl IMFSourceReaderCallback_Impl for ReaderCallback_Impl {
     }
 
     fn OnEvent(&self, _: u32, event: Ref<IMFMediaEvent>) -> windows::core::Result<()> {
-        if let Some(event) = event.as_ref()
-            && matches!(
-                MF_EVENT_TYPE(unsafe { event.GetType()? } as i32),
-                mf::MEError | mf::MEVideoCaptureDeviceRemoved | mf::MEVideoCaptureDevicePreempted
-            )
-        {
-            let error = unsafe { event.GetStatus() }
-                .and_then(HRESULT::ok)
-                .err()
-                .map_or_else(
-                    || io::Error::other("Capture source failed"),
-                    io::Error::from,
-                );
+        if let Some(event) = event.as_ref() {
+            let error = match MF_EVENT_TYPE(unsafe { event.GetType()? } as i32) {
+                mf::MEVideoCaptureDevicePreempted => {
+                    io::Error::new(io::ErrorKind::ResourceBusy, "Capture device was preempted")
+                }
+                mf::MEError | mf::MEVideoCaptureDeviceRemoved => unsafe { event.GetStatus() }
+                    .and_then(HRESULT::ok)
+                    .err()
+                    .map_or_else(|| io::Error::other("Capture source failed"), capture_error),
+                _ => return Ok(()),
+            };
             let _ = self.0.send(Err(error));
         }
         Ok(())
@@ -390,7 +404,8 @@ impl Stream {
             self.device
                 .reader
                 .ReadSample(VIDEO, 0, None, None, None, None)
-        }?;
+        }
+        .map_err(capture_error)?;
         self.check_presence_at = Some(Instant::now() + PRESENCE_INTERVAL);
         Ok(())
     }

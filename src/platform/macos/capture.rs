@@ -1,8 +1,10 @@
 use std::io;
 use std::ptr;
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
+use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
@@ -10,7 +12,9 @@ use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_av_foundation::{
     AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDeviceFormat,
     AVCaptureDeviceInput, AVCaptureDevicePosition, AVCaptureOutput, AVCaptureSession,
-    AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate, AVMediaTypeVideo,
+    AVCaptureSessionErrorKey, AVCaptureSessionRuntimeErrorNotification, AVCaptureVideoDataOutput,
+    AVCaptureVideoDataOutputSampleBufferDelegate, AVError, AVFoundationErrorDomain,
+    AVMediaTypeVideo,
 };
 use objc2_core_foundation::{CFRetained, CFString, CFType, Type};
 use objc2_core_media::{
@@ -31,7 +35,9 @@ use objc2_core_video::{
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_422YpCbCr8,
     kCVPixelFormatType_422YpCbCr8_yuvs, kCVReturnSuccess,
 };
-use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSString};
+use objc2_foundation::{
+    NSArray, NSDictionary, NSError, NSNotification, NSNotificationCenter, NSNumber, NSString,
+};
 
 use super::{authorize, duration, monotonic_now};
 use crate::capture::{Captured, Mode, ModeInterval, Source};
@@ -142,6 +148,25 @@ fn start(device: Retained<AVCaptureDevice>, requested: Mode) -> io::Result<Strea
         session.addOutput(&output);
     }
 
+    // startRunning reports its NSError through the session's notification.
+    let (report_error, errors) = mpsc::channel();
+    let report = RcBlock::new(move |notification: ptr::NonNull<NSNotification>| {
+        let info = unsafe { notification.as_ref() }.userInfo();
+        if let Some(error) =
+            info.and_then(|info| info.objectForKey(unsafe { AVCaptureSessionErrorKey }.as_ref()))
+            && let Ok(error) = error.downcast::<NSError>()
+        {
+            let _ = report_error.send(ns_error(error));
+        }
+    });
+    let observer = unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(AVCaptureSessionRuntimeErrorNotification),
+            Some(session.as_ref()),
+            None,
+            &report,
+        )
+    };
     let mut stream = Stream {
         mode: requested,
         color: Color {
@@ -158,6 +183,8 @@ fn start(device: Retained<AVCaptureDevice>, requested: Mode) -> io::Result<Strea
         pixel_type: 0,
         clock: None,
         session,
+        observer,
+        errors,
         device,
         output,
         _delegate: delegate,
@@ -171,6 +198,7 @@ fn start(device: Retained<AVCaptureDevice>, requested: Mode) -> io::Result<Strea
     for (format, duration) in &candidates {
         match stream.run(format, *duration) {
             Ok(()) => return Ok(stream),
+            Err(error) if error.kind() == io::ErrorKind::ResourceBusy => return Err(error),
             Err(failed) => {
                 unsafe { stream.session.stopRunning() };
                 // Callbacks already queued for the failed format finish
@@ -191,6 +219,8 @@ pub struct Stream {
     /// The clock the session stamps frames with.
     clock: Option<Retained<CMClock>>,
     session: Retained<AVCaptureSession>,
+    observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    errors: Receiver<io::Error>,
     device: Retained<AVCaptureDevice>,
     output: Retained<AVCaptureVideoDataOutput>,
     _delegate: Retained<Delegate>,
@@ -212,6 +242,7 @@ impl Stream {
         };
         // A frame left from another format would fail the check.
         self.slot.sample.lock().unwrap().take();
+        self.errors.try_iter().for_each(drop);
 
         // The session replaces the active format with its preset's unless the
         // device stays locked until it runs.
@@ -223,7 +254,7 @@ impl Stream {
         unsafe { self.device.unlockForConfiguration() };
         configured?;
         if !unsafe { self.session.isRunning() } {
-            return Err(io::Error::other("Capture session did not start"));
+            return Err(self.session_error("Capture session did not start"));
         }
         self.clock = unsafe { self.session.synchronizationClock() };
 
@@ -240,7 +271,7 @@ impl Stream {
             // A session still running without a frame can belong to a slow
             // camera.
             if first.is_none() && !unsafe { self.session.isRunning() } {
-                return Err(io::Error::other("Capture session stopped"));
+                return Err(self.session_error("Capture session stopped"));
             }
             if let Some(buffer) = first.as_ref().and_then(Sample::image) {
                 self.check(&buffer)?;
@@ -320,7 +351,7 @@ impl Stream {
                 ));
             }
             if !unsafe { self.session.isRunning() } {
-                return Err(io::Error::other("Capture session stopped"));
+                return Err(self.session_error("Capture session stopped"));
             }
             return Ok(None);
         };
@@ -388,11 +419,18 @@ impl Stream {
     pub fn stop(self) -> io::Result<()> {
         Ok(())
     }
+
+    fn session_error(&self, message: &'static str) -> io::Error {
+        self.errors
+            .recv_timeout(FIRST_FRAME)
+            .unwrap_or_else(|_| io::Error::other(message))
+    }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
         autoreleasepool(|_| unsafe {
+            NSNotificationCenter::defaultCenter().removeObserver(self.observer.as_ref());
             self.session.stopRunning();
             self.output.setSampleBufferDelegate_queue(None, None);
         });
@@ -598,7 +636,19 @@ fn mismatch() -> io::Error {
 }
 
 fn ns_error(error: Retained<NSError>) -> io::Error {
-    io::Error::other(error.localizedDescription().to_string())
+    let busy = unsafe { AVFoundationErrorDomain } == Some(&*error.domain())
+        && matches!(
+            AVError(error.code()),
+            AVError::DeviceAlreadyUsedByAnotherSession
+                | AVError::DeviceInUseByAnotherApplication
+                | AVError::DeviceLockedForConfigurationByAnotherProcess
+        );
+    let message = error.localizedDescription().to_string();
+    if busy {
+        io::Error::new(io::ErrorKind::ResourceBusy, message)
+    } else {
+        io::Error::other(message)
+    }
 }
 
 #[cfg(test)]
