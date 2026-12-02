@@ -915,7 +915,7 @@ impl Ui {
             .style(|_: &mut egui::Style| {})
             .config(config)
             .ui(ui, |ui| {
-                let source_menu_open = icon_menu(ui, icon::ARROW_SQUARE_IN, |ui| {
+                let source_menu_open = icon_menu(ui, icon::ARROW_SQUARE_IN, |ui, _| {
                     ui.set_min_width(MENU_WIDTH);
                     self.sources(ui);
                 });
@@ -924,19 +924,21 @@ impl Ui {
                 }
                 self.source_menu_open = source_menu_open;
                 ui.add_enabled_ui(self.status.device.is_some(), |ui| {
-                    icon_menu(ui, icon::WAVE_SQUARE, |ui| self.mode_menu(ui));
+                    icon_menu(ui, icon::WAVE_SQUARE, |ui, scrollbar_width| {
+                        self.mode_menu(ui, scrollbar_width);
+                    });
                 });
-                icon_menu(ui, icon::RESIZE, |ui| {
+                icon_menu(ui, icon::RESIZE, |ui, _| {
                     ui.set_min_width(MENU_WIDTH);
                     self.scales(ui, geometry, None);
                     self.reset_zoom(ui, geometry);
                 });
                 ui.add_enabled_ui(self.status.device.is_some(), |ui| {
-                    icon_menu(ui, icon::DEVICE_ROTATE, |ui| {
+                    icon_menu(ui, icon::DEVICE_ROTATE, |ui, _| {
                         self.orientations(ui, MENU_WIDTH);
                     });
                 });
-                icon_menu(ui, icon::GEAR_SIX, |ui| {
+                icon_menu(ui, icon::GEAR_SIX, |ui, _| {
                     ui.set_min_width(MENU_WIDTH);
                     self.options(ui, audio);
                 });
@@ -1332,8 +1334,12 @@ impl Ui {
         }
     }
 
-    fn mode_menu(&mut self, ui: &mut egui::Ui) {
+    fn mode_menu(&mut self, ui: &mut egui::Ui, scrollbar_width: f32) {
         ui.set_min_width(MENU_WIDTH);
+        // Submenus anchor to the row's edge, inside the scroll area's gutter.
+        let config = MenuConfig::find(ui);
+        let gap = config.submenu_gap + scrollbar_width;
+        let config = config.submenu_gap(gap);
         let current = self.status.mode;
         let spacing = ui.spacing();
         let row_height = spacing
@@ -1356,13 +1362,14 @@ impl Ui {
                 ui.add(button);
                 continue;
             }
-            SubMenuButton::from_button(button).ui(ui, |ui| {
+            let submenu = SubMenuButton::from_button(button).config(config.clone());
+            submenu.ui(ui, |ui| {
                 // Give a low submenu room for its headings and two rows.
                 let top = row
                     .top()
                     .min(ui.ctx().content_rect().bottom() - 4.0 * ROW_HEIGHT);
                 ui.push_id(egui::IdSalt::new((&self.status.device, size)), |ui| {
-                    scroll_menu(ui, top, |ui| self.mode_grid(ui, size, current));
+                    scroll_menu(ui, top, |ui, _| self.mode_grid(ui, size, current));
                 });
             });
         }
@@ -1656,7 +1663,7 @@ fn icon_button(ui: &mut egui::Ui, glyph: &str, selected: bool) -> egui::Response
 
 /// Shows an icon button that opens a menu of `contents` and returns whether
 /// the menu is open.
-fn icon_menu(ui: &mut egui::Ui, glyph: &str, contents: impl FnOnce(&mut egui::Ui)) -> bool {
+fn icon_menu(ui: &mut egui::Ui, glyph: &str, contents: impl FnOnce(&mut egui::Ui, f32)) -> bool {
     let id = ui.next_auto_id();
     MenuButton::from_button(glyph_button(glyph, false))
         .ui(ui, |ui| {
@@ -1677,15 +1684,19 @@ fn close_menu(ui: &egui::Ui) {
 }
 
 /// Shows `contents` in a menu whose frame starts at `top` and scrolls where it
-/// would pass the bottom of the window.
-fn scroll_menu(ui: &mut egui::Ui, top: f32, contents: impl FnOnce(&mut egui::Ui)) {
+/// would pass the bottom of the window. The callback gets the reserved scrollbar width.
+fn scroll_menu(ui: &mut egui::Ui, top: f32, contents: impl FnOnce(&mut egui::Ui, f32)) {
     let frame = Frame::popup(ui.style()).total_margin().sum().y;
     let bottom = ui.ctx().content_rect().bottom() - PANEL_MARGIN;
     // The popup inherits its previous size, which can be shorter than the window.
     ui.set_max_height((bottom - top - frame).max(ROW_HEIGHT));
+    let width = ui.available_width();
     egui::ScrollArea::vertical()
         .min_scrolled_height(0.0)
-        .show(ui, contents);
+        .show(ui, |ui| {
+            let scrollbar_width = (width - ui.available_width()).max(0.0);
+            contents(ui, scrollbar_width);
+        });
 }
 
 /// An icon button. Icon buttons take no keyboard focus, which belongs to the
@@ -2768,7 +2779,7 @@ mod tests {
                         if !Popup::is_id_open(&ctx, popup) {
                             Popup::open_id(&ctx, popup);
                         }
-                        assert!(icon_menu(root, icon::ARROW_SQUARE_IN, |ui| {
+                        assert!(icon_menu(root, icon::ARROW_SQUARE_IN, |ui, _| {
                             for index in 0..rows {
                                 ui.label(format!("Source {index}"));
                             }
