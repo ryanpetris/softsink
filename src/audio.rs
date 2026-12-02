@@ -35,6 +35,8 @@ pub(crate) const MAX_DRIFT: f64 = 0.005;
 // Long enough for an output that has to wake up, such as a suspended
 // Bluetooth sink, before a start counts as failed.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(any(target_os = "windows", test))]
+const BACKEND_ERROR_TIMEOUT: Duration = Duration::from_secs(1);
 
 // No capture timestamp reaches this value while playback is muted on connect.
 const HELD: u64 = u64::MAX;
@@ -171,6 +173,12 @@ enum Message {
     Select(Option<(Source, Arc<Session>, Sender<Message>)>),
     /// A stream of the selected source failed.
     Failed,
+    #[cfg(target_os = "windows")]
+    BackendError {
+        stream_id: usize,
+        endpoint: Endpoint,
+        warning: BackendWarning,
+    },
     /// A recording level for the paired input.
     Level(f32, usize),
     /// A mute state for the paired input.
@@ -185,6 +193,32 @@ enum Message {
     Poll,
     #[cfg(target_os = "android")]
     Quit,
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+enum Endpoint {
+    Capture,
+    Playback,
+}
+
+#[cfg(any(target_os = "windows", test))]
+struct BackendWarning {
+    progress: Arc<AtomicUsize>,
+    callbacks: usize,
+    deadline: Instant,
+    error: cpal::Error,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn stalled_backend(warning: &mut Option<BackendWarning>, now: Instant) -> Option<cpal::Error> {
+    let pending = warning.as_ref()?;
+    if pending.progress.load(Relaxed) != pending.callbacks {
+        *warning = None;
+    } else if now >= pending.deadline {
+        return warning.take().map(|pending| pending.error);
+    }
+    None
 }
 
 /// The playback volume and mute. Where the paired input has a recording
@@ -518,16 +552,35 @@ fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
     let mut stream_id = 0;
     let mut retry = true;
     let mut pending = None;
+    #[cfg(target_os = "windows")]
+    let mut backend_warnings = [None, None];
     // Set once a failure is printed, and cleared when audio plays or the
     // source changes, so each outage prints one line.
     let reported = Arc::new(AtomicBool::new(false));
     loop {
-        // Streams that play need no checking: a failure arrives as a message.
+        #[cfg(target_os = "windows")]
+        let checking_backend = if let (Some(_), Some((_, session, wake))) = (&playing, &current) {
+            if backend_warnings.iter().any(Option::is_some) {
+                let now = Instant::now();
+                if let Some(error) = backend_warnings
+                    .iter_mut()
+                    .find_map(|warning| stalled_backend(warning, now))
+                {
+                    stream_failed(session, &reported, wake, error);
+                }
+            }
+            backend_warnings.iter().any(Option::is_some)
+        } else {
+            backend_warnings = [None, None];
+            false
+        };
         let message = match pending.take() {
             Some(message) => Ok(message),
             None => match &playing {
                 Some((_, Some(_))) => requests.recv_timeout(Duration::from_millis(50)),
                 None if current.is_some() && retry => requests.recv_timeout(Duration::from_secs(1)),
+                #[cfg(target_os = "windows")]
+                Some(_) if checking_backend => requests.recv_timeout(Duration::from_millis(500)),
                 _ if level.is_some() => requests.recv_timeout(Duration::from_millis(500)),
                 _ => requests.recv().map_err(|_| RecvTimeoutError::Disconnected),
             },
@@ -625,6 +678,17 @@ fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
                 continue;
             }
             Ok(Message::Poll) => continue,
+            #[cfg(target_os = "windows")]
+            Ok(Message::BackendError {
+                stream_id: warned_stream,
+                endpoint,
+                warning,
+            }) => {
+                if playing.is_some() && warned_stream == stream_id {
+                    backend_warnings[endpoint as usize] = Some(warning);
+                }
+                continue;
+            }
             // Both streams can report one outage. The second report must not
             // cut short the wait before the next attempt.
             Ok(Message::Failed) if playing.is_none() => continue,
@@ -676,6 +740,10 @@ fn run(requests: Receiver<Message>, gain: Arc<Gain>) {
         session.failed.store(false, Relaxed);
         session.underruns.store(0, Relaxed);
         stream_id += 1;
+        #[cfg(target_os = "windows")]
+        {
+            backend_warnings = [None, None];
+        }
         let result = pair().and_then(|(device, host, input_level)| {
             // A reopened input can lose the controls it had. Forced
             // controls stay unread until released.
@@ -727,17 +795,46 @@ fn stream_error(
     session: Arc<Session>,
     reported: Arc<AtomicBool>,
     wake: Sender<Message>,
+    #[cfg(target_os = "windows")] (stream_id, endpoint, progress): (
+        usize,
+        Endpoint,
+        Arc<AtomicUsize>,
+    ),
 ) -> impl FnMut(cpal::Error) {
-    move |error| {
-        if matches!(
-            error.kind(),
-            ErrorKind::DeviceNotAvailable
-                | ErrorKind::HostUnavailable
-                | ErrorKind::StreamInvalidated
-                | ErrorKind::UnsupportedConfig
-        ) {
+    #[cfg(target_os = "windows")]
+    let mut last_warned_callback = None;
+    move |error| match error.kind() {
+        ErrorKind::DeviceNotAvailable
+        | ErrorKind::HostUnavailable
+        | ErrorKind::StreamInvalidated
+        | ErrorKind::UnsupportedConfig => {
             stream_failed(&session, &reported, &wake, error);
         }
+        // WASAPI can report BackendError when its thread exits or when
+        // raising its priority fails and callbacks continue.
+        #[cfg(target_os = "windows")]
+        ErrorKind::BackendError if !session.stopped() => {
+            let callbacks = progress.load(Relaxed);
+            if last_warned_callback != Some(callbacks) {
+                last_warned_callback = Some(callbacks);
+                let grace = if callbacks == 0 {
+                    START_TIMEOUT
+                } else {
+                    BACKEND_ERROR_TIMEOUT
+                };
+                let _ = wake.send(Message::BackendError {
+                    stream_id,
+                    endpoint,
+                    warning: BackendWarning {
+                        progress: Arc::clone(&progress),
+                        callbacks,
+                        deadline: Instant::now() + grace,
+                        error,
+                    },
+                });
+            }
+        }
+        _ => {}
     }
 }
 
@@ -849,16 +946,28 @@ fn open(
     let capture = {
         let mut writer = writer;
         let channels = usize::from(input_config.channels);
+        #[cfg(target_os = "windows")]
+        let progress = Arc::new(AtomicUsize::new(0));
+        #[cfg(target_os = "windows")]
+        let callbacks = Arc::clone(&progress);
         input.build_input_stream(
             input_config,
             move |data: &[f32], info| {
+                #[cfg(target_os = "windows")]
+                callbacks.fetch_add(1, Relaxed);
                 writer.write(
                     info.timestamp().capture.as_nanos() as u64,
                     data.chunks_exact(channels)
                         .map(|frame| [frame[0], frame.get(1).copied().unwrap_or(frame[0])]),
                 );
             },
-            stream_error(Arc::clone(session), Arc::clone(reported), wake.clone()),
+            stream_error(
+                Arc::clone(session),
+                Arc::clone(reported),
+                wake.clone(),
+                #[cfg(target_os = "windows")]
+                (stream_id, Endpoint::Capture, progress),
+            ),
             None,
         )?
     };
@@ -867,9 +976,15 @@ fn open(
     let mut previous_gain = gain.current(session);
     let mut priming = true;
     let output_session = Arc::clone(session);
+    #[cfg(target_os = "windows")]
+    let progress = Arc::new(AtomicUsize::new(0));
+    #[cfg(target_os = "windows")]
+    let callbacks = Arc::clone(&progress);
     let playback = output.build_output_stream(
         output_config,
         move |data: &mut [f32], _| {
+            #[cfg(target_os = "windows")]
+            callbacks.fetch_add(1, Relaxed);
             data.fill(0.0);
             let frames = data.len() / output_channels;
             if frames == 0 || output_session.stopped() {
@@ -945,7 +1060,13 @@ fn open(
                 output_session.started.store(stream_id, Release);
             }
         },
-        stream_error(Arc::clone(session), Arc::clone(reported), wake.clone()),
+        stream_error(
+            Arc::clone(session),
+            Arc::clone(reported),
+            wake.clone(),
+            #[cfg(target_os = "windows")]
+            (stream_id, Endpoint::Playback, progress),
+        ),
         None,
     )?;
 
@@ -974,6 +1095,35 @@ fn ratio_adjustment(fill: usize, target: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_warnings_check_progress_on_the_reporting_endpoint() {
+        let capture = Arc::new(AtomicUsize::new(1));
+        let playback = Arc::new(AtomicUsize::new(1));
+        let now = Instant::now();
+        let deadline = now + BACKEND_ERROR_TIMEOUT;
+        let warning = |progress| {
+            Some(BackendWarning {
+                progress,
+                callbacks: 1,
+                deadline,
+                error: ErrorKind::BackendError.into(),
+            })
+        };
+        let mut capture_warning = warning(Arc::clone(&capture));
+        let mut playback_warning = warning(Arc::clone(&playback));
+        assert_eq!(stalled_backend(&mut capture_warning, now), None);
+        assert_eq!(stalled_backend(&mut playback_warning, now), None);
+
+        playback.fetch_add(1, Relaxed);
+        assert_eq!(stalled_backend(&mut playback_warning, deadline), None);
+        assert!(playback_warning.is_none());
+        assert_eq!(
+            stalled_backend(&mut capture_warning, deadline),
+            Some(ErrorKind::BackendError.into())
+        );
+        assert!(capture_warning.is_none());
+    }
 
     #[cfg(not(target_os = "android"))]
     #[test]
