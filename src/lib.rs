@@ -27,7 +27,7 @@ use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{
     ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle,
 };
-use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use capture::{Event, Inbox};
@@ -269,7 +269,11 @@ impl ApplicationHandler<Event> for App {
                 self.redraw_at = None;
                 self.startup.view().0.forget_input();
                 match self.open_renderer(window) {
-                    Ok(renderer) => {
+                    Ok(mut renderer) => {
+                        // The new egui state has not seen the window gain
+                        // focus, and shows keyboard focus only once it has.
+                        let focused = renderer.window.has_focus();
+                        renderer.window_event(&WindowEvent::Focused(focused));
                         self.renderer = Some(renderer);
                         return;
                     }
@@ -388,16 +392,25 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::KeyboardInput { event, .. }
                 if blocked
                     && event.state == ElementState::Pressed
-                    && event.logical_key == Key::Named(winit::keyboard::NamedKey::BrowserBack) =>
+                    && event.logical_key == Key::Named(NamedKey::BrowserBack) =>
             {
                 event_loop.exit();
                 return;
             }
-            // Keys go to the program only, which keeps egui's keyboard
-            // navigation off. A settings error takes them from the program
-            // and gives them to egui, so the dialog works from the keyboard.
-            WindowEvent::KeyboardInput { event, .. }
-                if !blocked && event.state == ElementState::Pressed && !event.repeat =>
+            // Shortcuts belong to the program, and egui gets only the keys
+            // that navigate the controls. A settings error takes every key
+            // from the program and gives it to egui for the dialog.
+            // On Windows, winit synthesizes presses for keys already held when
+            // the window gains focus, such as the Esc that closed another
+            // window, and those are not shortcuts.
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } if !blocked
+                && event.state == ElementState::Pressed
+                && !event.repeat
+                && !(cfg!(windows) && *is_synthetic) =>
             {
                 match event.physical_key {
                     PhysicalKey::Code(KeyCode::F11)
@@ -410,9 +423,7 @@ impl ApplicationHandler<Event> for App {
                     }
                     #[cfg(target_os = "android")]
                     // Back closes what is open before it leaves the app.
-                    _ if event.logical_key
-                        == Key::Named(winit::keyboard::NamedKey::BrowserBack) =>
-                    {
+                    _ if event.logical_key == Key::Named(NamedKey::BrowserBack) => {
                         if !ui.escape(renderer.egui_ctx(), &window) {
                             event_loop.exit();
                         }
@@ -452,7 +463,16 @@ impl ApplicationHandler<Event> for App {
             }
             _ => {}
         }
-        if blocked || !matches!(event, WindowEvent::KeyboardInput { .. }) {
+        let for_egui = match &event {
+            WindowEvent::KeyboardInput { event, .. } => {
+                blocked
+                    || platform::SHELL != platform::Shell::Mobile
+                        && (event.state == ElementState::Released
+                            || navigates(&event.logical_key, event.repeat, self.modifiers))
+            }
+            _ => true,
+        };
+        if for_egui {
             redraw |= renderer.window_event(&event);
         }
         match event {
@@ -664,6 +684,24 @@ fn zoom_modifiers(modifiers: ModifiersState, shortcut: ModifiersState) -> bool {
     modifiers == shortcut || modifiers == shortcut | ModifiersState::SHIFT
 }
 
+/// Whether pressing `key` navigates or activates the controls. A modifier other
+/// than Shift makes it someone else's shortcut, such as Alt+Space, and holding
+/// Enter or Space activates a control once.
+fn navigates(key: &Key, repeat: bool, modifiers: ModifiersState) -> bool {
+    (modifiers - ModifiersState::SHIFT).is_empty()
+        && match key {
+            Key::Named(
+                NamedKey::Tab
+                | NamedKey::ArrowUp
+                | NamedKey::ArrowDown
+                | NamedKey::ArrowLeft
+                | NamedKey::ArrowRight,
+            ) => true,
+            Key::Named(NamedKey::Enter | NamedKey::Space) => !repeat,
+            _ => false,
+        }
+}
+
 /// Runs the app on `event_loop`, which the platform's entry point builds.
 pub fn run(event_loop: EventLoop<Event>) -> Result<(), Box<dyn Error>> {
     #[cfg(target_os = "macos")]
@@ -791,6 +829,32 @@ mod tests {
         );
         assert_eq!(key(KeyCode::ControlRight, Released), ModifiersState::SHIFT);
         assert_eq!(key(KeyCode::ShiftRight, Released), ModifiersState::empty());
+    }
+
+    #[test]
+    fn navigation_keys_take_shift_only_and_activate_once() {
+        let none = ModifiersState::empty();
+        let shift = ModifiersState::SHIFT;
+        for (name, repeats) in [
+            (NamedKey::Tab, true),
+            (NamedKey::ArrowRight, true),
+            (NamedKey::Enter, false),
+            (NamedKey::Space, false),
+        ] {
+            let key = Key::Named(name);
+            assert!(navigates(&key, false, none));
+            assert!(navigates(&key, false, shift));
+            assert_eq!(navigates(&key, true, none), repeats, "{key:?}");
+            for other in [
+                ModifiersState::CONTROL,
+                ModifiersState::ALT,
+                ModifiersState::SUPER,
+            ] {
+                assert!(!navigates(&key, false, other), "{key:?} {other:?}");
+            }
+        }
+        assert!(!navigates(&Key::Named(NamedKey::Escape), false, none));
+        assert!(!navigates(&Key::Character("c".into()), false, none));
     }
 
     #[test]

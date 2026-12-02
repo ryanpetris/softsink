@@ -8,7 +8,7 @@ use egui::{
     Align, Align2, Atom, Button, Color32, CornerRadius, CursorIcon, Event, FontData,
     FontDefinitions, FontFamily, FontId, Frame, Id, LayerId, Margin, Order, PointerButton, Popup,
     PopupCloseBehavior, Rect, RichText, Sense, Shadow, Slider, Stroke, StrokeKind, TextStyle,
-    UiBuilder, pos2, vec2,
+    UiBuilder, UiKind, UiStackInfo, pos2, vec2,
 };
 use egui_wgpu::ScreenDescriptor;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -163,6 +163,8 @@ pub struct Ui {
     /// empty space, where a press moves the window.
     title_bar: Option<(Rect, [Rect; 2])>,
     menu_open: bool,
+    /// Whether a control has keyboard focus.
+    navigating: bool,
     shown: f32,
     /// Whether a drag on the volume slider has yet to change the level.
     volume_drag: bool,
@@ -215,6 +217,7 @@ impl Ui {
             over_controls: false,
             title_bar: None,
             menu_open: false,
+            navigating: false,
             shown: 0.0,
             volume_drag: false,
             settings_error: None,
@@ -333,14 +336,15 @@ impl Ui {
             && !window.is_maximized()
     }
 
-    /// Whether the immersive controls show. An open menu, the panel, or a
-    /// settings error keeps them up until it closes, and closing it restarts
+    /// Whether the immersive controls show. An open menu, the panel, keyboard
+    /// focus, or a settings error keeps them up until it ends, which restarts
     /// the timeout.
     fn awake(&self) -> bool {
         self.last_activity.elapsed() < HIDE_AFTER
             || self.over_controls
             || self.menu_open
             || self.panel
+            || self.navigating
             || self.settings_error.is_some()
     }
 
@@ -509,15 +513,30 @@ impl Ui {
         true
     }
 
-    /// Closes an open menu or the panel, or otherwise leaves fullscreen, and
-    /// returns whether it did any of these.
+    /// Closes an open menu or the panel, or otherwise leaves fullscreen or
+    /// ends keyboard navigation, and returns whether it did any of these.
     pub fn escape(&mut self, ctx: &egui::Context, window: &Window) -> bool {
+        let fullscreen = window.fullscreen().is_some();
+        self.escape_from(ctx, fullscreen, || platform::set_fullscreen(window, false))
+    }
+
+    fn escape_from(
+        &mut self,
+        ctx: &egui::Context,
+        fullscreen: bool,
+        leave_fullscreen: impl FnOnce(),
+    ) -> bool {
         if Popup::is_any_open(ctx) {
             Popup::close_all(ctx);
-        } else if self.panel {
+        } else if fullscreen && !self.panel {
+            leave_fullscreen();
+        } else if self.panel || self.navigating {
             self.panel = false;
-        } else if window.fullscreen().is_some() {
-            platform::set_fullscreen(window, false);
+            ctx.memory_mut(|memory| {
+                if let Some(id) = memory.focused() {
+                    memory.surrender_focus(id);
+                }
+            });
         } else {
             return false;
         }
@@ -539,8 +558,10 @@ impl Ui {
         if window.fullscreen().is_some() || window.is_maximized() {
             self.edge = None;
         }
-        self.title_bar = None;
         let ctx = ui.ctx().clone();
+        if ctx.input(|input| input.key_pressed(egui::Key::Tab)) {
+            self.activity();
+        }
         let rect = ui.max_rect();
         let mut over_controls = false;
         let top = self.video_top(window);
@@ -555,12 +576,14 @@ impl Ui {
         self.video_input
             .apply(ui, video_rect, geometry, &mut self.view, pinch);
         if top == 0.0 {
+            self.title_bar = None;
             self.source_menu_open = false;
             let awake = self.awake();
             if awake
                 && !self.over_controls
                 && !self.menu_open
                 && !self.panel
+                && !self.navigating
                 && self.settings_error.is_none()
             {
                 ctx.request_repaint_after(HIDE_AFTER.saturating_sub(self.last_activity.elapsed()));
@@ -631,6 +654,15 @@ impl Ui {
             self.save_settings();
         }
         self.settings_error(&ctx, top);
+        let navigating = match &self.settings_error {
+            Some(_) => false,
+            None => focus_ring(&ctx),
+        };
+        if self.navigating && !navigating {
+            self.activity();
+            ctx.request_repaint();
+        }
+        self.navigating = navigating;
         if let Some(edge) = self.edge {
             ctx.set_cursor_icon(resize_cursor(edge));
         }
@@ -802,61 +834,90 @@ impl Ui {
                 let custom = self.shell == Shell::Custom;
                 // Sensing clicks as well makes egui wait for pointer movement
                 // before the drag starts, so a press on a header button stays
-                // a click. Keyboard focus belongs to the settings error
-                // dialog alone.
+                // a click. Empty space takes no keyboard focus.
                 let sense = Sense::CLICK | Sense::DRAG;
                 let drag = custom.then(|| ui.interact(ui.max_rect(), Id::unique("header"), sense));
-                // Reserve space for the window buttons so the volume slider
-                // can shrink to the width left by the menus.
-                let controls = ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if custom {
-                        if close_button(ui).clicked() {
-                            self.quit = true;
+                // The menus come first so Tab follows the header from left to
+                // right. The buttons keep their width, so the last pass tells
+                // how much of it the menus and the volume slider can fill.
+                let buttons_width = match self.title_bar {
+                    Some((_, [_, buttons])) => buttons.width(),
+                    None => {
+                        ui.ctx().request_discard("Measure the header buttons");
+                        0.0
+                    }
+                };
+                let full = ui.max_rect();
+                let buttons_left = full.right() - buttons_width;
+                // Justifying the menu row to the header height keeps its buttons centered.
+                let layout = egui::Layout::left_to_right(Align::Center).with_cross_justify(true);
+                let builder = UiBuilder::new()
+                    .max_rect(full.with_max_x(buttons_left - ui.spacing().item_spacing.x))
+                    .layout(layout);
+                let menus = ui
+                    .scope_builder(builder, |ui| {
+                        // All of the header but the window's own buttons
+                        // belongs to the app, which a settings error holds
+                        // until the user answers it.
+                        if self.settings_error.is_some() {
+                            hold_for_settings_error(ui);
                         }
-                        let maximized = window.is_maximized();
-                        let maximize = if maximized { icon::COPY } else { icon::SQUARE };
-                        if icon_button(ui, maximize, false).clicked() {
-                            window.set_maximized(!maximized);
+                        // The menus start clear of the system's window buttons.
+                        #[cfg(target_os = "macos")]
+                        {
+                            let end = platform::place_window_buttons(window, HEADER_HEIGHT, true);
+                            self.window_buttons_end = end;
+                            ui.add_space(end + 8.0 - ui.cursor().left());
                         }
-                        if icon_button(ui, icon::MINUS, false).clicked() {
-                            window.set_minimized(true);
-                        }
-                        ui.add_space(8.0);
-                    }
-                    // The rest of the header belongs to the app, which a
-                    // settings error holds until the user answers it.
-                    if self.settings_error.is_some() {
-                        hold_for_settings_error(ui);
-                    }
-                    if icon_button(ui, icon::CORNERS_OUT, false).clicked() {
-                        toggle_fullscreen(window);
-                    }
-                    if custom && icon_button(ui, icon::MONITOR_PLAY, false).clicked() {
-                        self.settings.window_layout = Layout::Immersive;
-                        self.save_settings();
-                    }
-                    ui.add_space(8.0);
-                    self.copy_button(ui, video);
-                    let buttons = ui.min_rect();
-
-                    // Justifying the menu row to the header height keeps its buttons centered.
-                    let layout =
-                        egui::Layout::left_to_right(Align::Center).with_cross_justify(true);
-                    let menus = ui
-                        .with_layout(layout, |ui| {
-                            // The menus start clear of the system's window buttons.
-                            #[cfg(target_os = "macos")]
-                            {
-                                let end =
-                                    platform::place_window_buttons(window, HEADER_HEIGHT, true);
-                                self.window_buttons_end = end;
-                                ui.add_space(end + 8.0 - ui.cursor().left());
+                        self.header_menus(ui, audio, geometry)
+                    })
+                    .inner;
+                let builder = UiBuilder::new()
+                    .max_rect(full.with_min_x(buttons_left))
+                    .layout(egui::Layout::left_to_right(Align::Center));
+                let buttons = ui
+                    .scope_builder(builder, |ui| {
+                        ui.scope(|ui| {
+                            if self.settings_error.is_some() {
+                                hold_for_settings_error(ui);
                             }
-                            self.header_menus(ui, audio, geometry)
-                        })
-                        .inner;
-                    [menus, buttons]
-                });
+                            self.copy_button(ui, video);
+                            ui.add_space(8.0);
+                            if custom && icon_button(ui, icon::MONITOR_PLAY, false).clicked() {
+                                self.settings.window_layout = Layout::Immersive;
+                                self.save_settings();
+                            }
+                            if icon_button(ui, icon::CORNERS_OUT, false).clicked() {
+                                toggle_fullscreen(window);
+                            }
+                        });
+                        if custom {
+                            ui.add_space(8.0);
+                            // The window's own buttons work during a settings
+                            // error, but only its dialog takes keyboard focus.
+                            let sense = if self.settings_error.is_some() {
+                                Sense::CLICK
+                            } else {
+                                Sense::click()
+                            };
+                            let minimize = glyph_button(icon::MINUS, false).sense(sense);
+                            if ui.add(minimize).clicked() {
+                                window.set_minimized(true);
+                            }
+                            let maximized = window.is_maximized();
+                            let maximize = if maximized { icon::COPY } else { icon::SQUARE };
+                            let maximize = glyph_button(maximize, false).sense(sense);
+                            if ui.add(maximize).clicked() {
+                                window.set_maximized(!maximized);
+                            }
+                            if close_button(ui, sense).clicked() {
+                                self.quit = true;
+                            }
+                        }
+                        ui.min_rect()
+                    })
+                    .inner;
+                let controls = [menus, buttons];
                 let header = ui.max_rect() + frame.inner_margin;
                 // A hairline parts the header from the video and the menus
                 // that open over it.
@@ -865,7 +926,7 @@ impl Ui {
                     header.bottom() - HAIRLINE.width / 2.0,
                     HAIRLINE,
                 );
-                self.title_bar = Some((header, controls.inner));
+                self.title_bar = Some((header, controls));
                 // Only a press on empty header space moves the window, not
                 // one that starts on a control and drags off it.
                 let origin = ui.input(|input| input.pointer.press_origin());
@@ -897,7 +958,6 @@ impl Ui {
                     && drag.double_clicked()
                     && drag.interact_pointer_pos().is_some_and(|pos| {
                         controls
-                            .inner
                             .iter()
                             .all(|rect| !rect.expand(margin).contains(pos))
                     })
@@ -919,43 +979,54 @@ impl Ui {
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside);
         egui::MenuBar::new()
             .style(|_: &mut egui::Style| {})
-            .config(config)
+            .config(config.clone())
             .ui(ui, |ui| {
-                let source_menu_open = icon_menu(ui, icon::ARROW_SQUARE_IN, |ui, _| {
-                    ui.set_min_width(MENU_WIDTH);
-                    self.sources(ui);
-                });
-                if source_menu_open && !self.source_menu_open {
-                    let _ = self.scan.try_send(());
-                }
-                self.source_menu_open = source_menu_open;
-                ui.add_enabled_ui(self.status.device.is_some(), |ui| {
-                    icon_menu(ui, icon::WAVE_SQUARE, |ui, scrollbar_width| {
-                        self.mode_menu(ui, scrollbar_width);
+                // A pointer resting on a button of a menu bar switches to its
+                // menu, which would replace one opened from the keyboard.
+                let config = match focused(ui.ctx()) {
+                    Some(_) => config,
+                    None => MenuConfig::find(ui),
+                };
+                let info = UiStackInfo::new(UiKind::Menu)
+                    .with_tag_value(MenuConfig::MENU_CONFIG_TAG, config);
+                ui.scope_builder(UiBuilder::new().ui_stack_info(info), |ui| {
+                    let source_menu_open = icon_menu(ui, icon::ARROW_SQUARE_IN, |ui, _| {
+                        ui.set_min_width(MENU_WIDTH);
+                        self.sources(ui);
                     });
-                });
-                icon_menu(ui, icon::RESIZE, |ui, _| {
-                    ui.set_min_width(MENU_WIDTH);
-                    self.scales(ui, geometry, None);
-                    self.reset_zoom(ui, geometry);
-                });
-                ui.add_enabled_ui(self.status.device.is_some(), |ui| {
-                    icon_menu(ui, icon::DEVICE_ROTATE, |ui, _| {
-                        self.orientations(ui, MENU_WIDTH);
+                    if source_menu_open && !self.source_menu_open {
+                        let _ = self.scan.try_send(());
+                    }
+                    self.source_menu_open = source_menu_open;
+                    ui.add_enabled_ui(self.status.device.is_some(), |ui| {
+                        icon_menu(ui, icon::WAVE_SQUARE, |ui, scrollbar_width| {
+                            self.mode_menu(ui, scrollbar_width);
+                        });
                     });
-                });
-                icon_menu(ui, icon::GEAR_SIX, |ui, _| {
-                    ui.set_min_width(MENU_WIDTH);
-                    self.options(ui, audio);
-                });
-                let readings = audio.readings();
-                if readings.available || readings.unavailable {
-                    ui.add_space(8.0);
-                    self.audio_controls(ui, audio, VOLUME_WIDTH, readings.unavailable);
-                }
-                // The cursor marks the end of the controls within the full-width menu bar.
-                ui.min_rect()
-                    .with_max_x(ui.cursor().left() - ui.spacing().item_spacing.x)
+                    icon_menu(ui, icon::RESIZE, |ui, _| {
+                        ui.set_min_width(MENU_WIDTH);
+                        self.scales(ui, geometry, None);
+                        self.reset_zoom(ui, geometry);
+                    });
+                    ui.add_enabled_ui(self.status.device.is_some(), |ui| {
+                        icon_menu(ui, icon::DEVICE_ROTATE, |ui, _| {
+                            self.orientations(ui, MENU_WIDTH);
+                        });
+                    });
+                    icon_menu(ui, icon::GEAR_SIX, |ui, _| {
+                        ui.set_min_width(MENU_WIDTH);
+                        self.options(ui, audio);
+                    });
+                    let readings = audio.readings();
+                    if readings.available || readings.unavailable {
+                        ui.add_space(8.0);
+                        self.audio_controls(ui, audio, VOLUME_WIDTH, readings.unavailable);
+                    }
+                    // The cursor marks the end of the controls within the full-width menu bar.
+                    ui.min_rect()
+                        .with_max_x(ui.cursor().left() - ui.spacing().item_spacing.x)
+                })
+                .inner
             })
             .inner
     }
@@ -1019,7 +1090,8 @@ impl Ui {
                             Shell::Mobile => {}
                         }
                         // A mobile app closes the way the platform closes apps.
-                        if self.shell != Shell::Mobile && close_button(ui).clicked() {
+                        if self.shell != Shell::Mobile && close_button(ui, Sense::click()).clicked()
+                        {
                             self.quit = true;
                         }
                     });
@@ -1087,6 +1159,7 @@ impl Ui {
                             }
                             heading(ui, "Options");
                             list(ui, |ui| self.options(ui, audio));
+                            scroll_to_focus(ui);
                         });
                 });
             })
@@ -1236,7 +1309,8 @@ impl Ui {
             if slider.changed() || slider.drag_stopped() {
                 self.volume_drag = false;
             }
-            if clicked || slider.drag_stopped() {
+            // The arrow keys change the level without a drag.
+            if clicked || slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
                 self.save_settings();
             }
         });
@@ -1674,16 +1748,56 @@ fn icon_button(ui: &mut egui::Ui, glyph: &str, selected: bool) -> egui::Response
 /// the menu is open.
 fn icon_menu(ui: &mut egui::Ui, glyph: &str, contents: impl FnOnce(&mut egui::Ui, f32)) -> bool {
     let id = ui.next_auto_id();
-    MenuButton::from_button(glyph_button(glyph, false))
-        .ui(ui, |ui| {
-            let top = ui
-                .ctx()
-                .read_response(id)
-                .map_or(0.0, |button| button.rect.bottom());
-            scroll_menu(ui, top, contents);
-        })
-        .1
-        .is_some()
+    let (button, menu) = MenuButton::from_button(glyph_button(glyph, false)).ui(ui, |ui| {
+        let top = ui
+            .ctx()
+            .read_response(id)
+            .map_or(0.0, |button| button.rect.bottom());
+        scroll_menu(ui, top, contents);
+    });
+    // Keyboard focus inside a menu that closes returns to its button.
+    let ctx = ui.ctx();
+    let popup = Popup::default_response_id(&button);
+    if !Popup::is_id_open(ctx, popup)
+        && ctx.read_response(popup).is_some()
+        && focused(ctx).is_some_and(|focus| focus.layer_id != button.layer_id)
+    {
+        button.request_focus();
+    }
+    menu.is_some()
+}
+
+/// The control with keyboard focus.
+fn focused(ctx: &egui::Context) -> Option<egui::Response> {
+    let id = ctx.memory(|memory| memory.focused())?;
+    ctx.read_response(id)
+}
+
+/// Rings the control with keyboard focus while the window has it, and returns
+/// whether there is one.
+fn focus_ring(ctx: &egui::Context) -> bool {
+    // A control that has just gone away still answers from the last pass.
+    let shown = |id| ctx.viewport(|viewport| viewport.this_pass.widgets.contains(id));
+    let Some(focus) = focused(ctx).filter(|focus| focus.has_focus() && shown(focus.id)) else {
+        return false;
+    };
+    ctx.layer_painter(focus.layer_id)
+        .with_clip_rect(focus.interact_rect)
+        .rect_stroke(focus.rect, 8, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+    true
+}
+
+/// Scrolls to a control of `ui` that just took keyboard focus.
+fn scroll_to_focus(ui: &egui::Ui) {
+    let focus = focused(ui.ctx()).filter(|focus| focus.layer_id == ui.layer_id());
+    let id = focus.as_ref().map(|focus| focus.id);
+    let last = ui.data_mut(|data| {
+        let last = data.get_temp_mut_or_default::<Option<Id>>(ui.scope_id().with("focus"));
+        std::mem::replace(last, id)
+    });
+    if let Some(focus) = focus.filter(|focus| last != Some(focus.id)) {
+        ui.scroll_to_rect(focus.rect, None);
+    }
 }
 
 fn close_menu(ui: &egui::Ui) {
@@ -1705,19 +1819,16 @@ fn scroll_menu(ui: &mut egui::Ui, top: f32, contents: impl FnOnce(&mut egui::Ui,
         .show(ui, |ui| {
             let scrollbar_width = (width - ui.available_width()).max(0.0);
             contents(ui, scrollbar_width);
+            scroll_to_focus(ui);
         });
 }
 
-/// An icon button. Icon buttons take no keyboard focus, which belongs to the
-/// settings error dialog alone.
 fn glyph_button(glyph: &str, selected: bool) -> Button<'_> {
     let font = FontId::new(ICON_SIZE, FontFamily::Name(ICON_FONT.into()));
-    Button::selectable(selected, RichText::new(glyph).font(font))
-        .min_size(vec2(34.0, 30.0))
-        .sense(Sense::CLICK)
+    Button::selectable(selected, RichText::new(glyph).font(font)).min_size(vec2(34.0, 30.0))
 }
 
-fn close_button(ui: &mut egui::Ui) -> egui::Response {
+fn close_button(ui: &mut egui::Ui, sense: Sense) -> egui::Response {
     ui.scope(|ui| {
         let hovered = &mut ui.visuals_mut().widgets.hovered;
         hovered.weak_bg_fill = CLOSE;
@@ -1725,7 +1836,7 @@ fn close_button(ui: &mut egui::Ui) -> egui::Response {
         let active = &mut ui.visuals_mut().widgets.active;
         active.weak_bg_fill = CLOSE.gamma_multiply(0.8);
         active.fg_stroke.color = Color32::WHITE;
-        icon_button(ui, icon::X, false)
+        ui.add(glyph_button(icon::X, false).sense(sense))
     })
     .inner
 }
@@ -2931,7 +3042,7 @@ mod tests {
                     |root| {
                         // An icon button stands in for the header's window
                         // buttons.
-                        assert!(!close_button(root).clicked());
+                        assert!(!close_button(root, Sense::CLICK).clicked());
                         ui.settings_error(root.ctx(), HEADER_HEIGHT);
                     },
                 )
@@ -2951,6 +3062,34 @@ mod tests {
         }
     }
 
+    fn key(key: egui::Key, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// Presses each key in a pass of its own over `contents`, with a pass
+    /// after it for focus that egui moves one pass late.
+    fn type_keys(ctx: &egui::Context, keys: &[egui::Key], mut contents: impl FnMut(&mut egui::Ui)) {
+        for &pressed in keys {
+            for events in [vec![key(pressed, Modifiers::NONE)], vec![]] {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 360.0))),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run_ui(raw, &mut contents)
+                    .drop_without_applying_deltas();
+            }
+        }
+    }
+
+    /// An interface with two sources, the first open with two modes, and the
+    /// commands it sends.
     fn ui_with_sources() -> (Ui, mpsc::Receiver<Command>) {
         let (commands, sent) = mpsc::channel();
         let mut ui = Ui::new(
@@ -2981,6 +3120,152 @@ mod tests {
             ..Default::default()
         });
         (ui, sent)
+    }
+
+    #[test]
+    fn the_keyboard_picks_a_source_and_a_mode_from_the_menus() {
+        use egui::Key::{ArrowDown, ArrowRight, Enter, Space, Tab};
+        let (mut ui, sent) = ui_with_sources();
+        let audio = Audio::new(0.0, true, false).unwrap();
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        // The pointer rests on the source button throughout.
+        ctx.run_ui(
+            egui::RawInput {
+                events: vec![Event::PointerMoved(pos2(20.0, 20.0))],
+                ..Default::default()
+            },
+            |root| {
+                ui.header_menus(root, &audio, None);
+            },
+        )
+        .drop_without_applying_deltas();
+        let mut type_keys = |keys: &[_]| {
+            type_keys(&ctx, keys, |root| {
+                ui.header_menus(root, &audio, None);
+            });
+        };
+
+        type_keys(&[Tab, Enter, ArrowDown, ArrowDown, Enter]);
+        assert!(matches!(sent.try_recv(), Ok(Command::Device(source)) if source.name == "Second"));
+        assert!(!Popup::is_any_open(&ctx));
+
+        // Focus is back on the source button, next to the mode button.
+        type_keys(&[Tab, Space, ArrowDown, ArrowRight, ArrowDown, Enter]);
+        assert!(matches!(
+            sent.try_recv(),
+            Ok(Command::Mode(_, mode)) if mode.interval.denominator == 30
+        ));
+        assert!(!Popup::is_any_open(&ctx));
+        assert!(focused(&ctx).is_some());
+
+        // So is focus in a menu that closes for another reason.
+        type_keys(&[Enter, ArrowDown]);
+        assert!(Popup::is_any_open(&ctx));
+        let inside = focused(&ctx).unwrap().layer_id;
+        Popup::close_all(&ctx);
+        type_keys(&[egui::Key::F35]);
+        assert!(focused(&ctx).is_some_and(|focus| focus.layer_id != inside));
+    }
+
+    #[test]
+    fn the_keyboard_mutes_and_saves_the_volume() {
+        let (save, saved) = mpsc::channel();
+        let mut ui = test_ui();
+        ui.save = save;
+        ui.settings.audio_software_volume = 0.5;
+        let audio = Audio::new(0.5, false, false).unwrap();
+        let ctx = egui::Context::default();
+        let mut type_keys = |keys: &[_]| {
+            type_keys(&ctx, keys, |root| {
+                root.horizontal(|root| ui.audio_controls(root, &audio, VOLUME_WIDTH, false));
+            });
+        };
+        type_keys(&[egui::Key::Tab, egui::Key::Space]);
+        assert!(saved.try_recv().unwrap().audio_software_muted);
+        type_keys(&[egui::Key::Tab, egui::Key::ArrowRight]);
+        let settings = saved.try_recv().unwrap();
+        assert!(!settings.audio_software_muted);
+        assert!(settings.audio_software_volume > 0.5);
+    }
+
+    #[test]
+    fn escape_leaves_fullscreen_before_it_ends_keyboard_navigation() {
+        let mut ui = test_ui();
+        let ctx = egui::Context::default();
+        type_keys(&ctx, &[egui::Key::Tab], |root| ui.copy_button(root, true));
+        let popup = Id::unique("menu");
+        Popup::open_id(&ctx, popup);
+        ui.panel = true;
+        ui.navigating = true;
+        let mut escape = |fullscreen| {
+            let mut left = false;
+            let handled = ui.escape_from(&ctx, fullscreen, || left = true);
+            (handled, left, Popup::is_any_open(&ctx), ui.panel)
+        };
+        assert_eq!(escape(true), (true, false, false, true));
+        assert_eq!(escape(true), (true, false, false, false));
+        // `navigating` still says a control has focus, as on a bar button.
+        assert_eq!(escape(true), (true, true, false, false));
+
+        type_keys(&ctx, &[egui::Key::Tab], |root| ui.copy_button(root, true));
+        assert!(focused(&ctx).is_some());
+        ui.navigating = true;
+        assert!(ui.escape_from(&ctx, false, || panic!("not fullscreen")));
+        assert!(focused(&ctx).is_none());
+        ui.navigating = false;
+        assert!(!ui.escape_from(&ctx, false, || panic!("not fullscreen")));
+    }
+
+    #[test]
+    fn keyboard_focus_scrolls_the_panel_in_both_directions() {
+        let (mut ui, _) = ui_with_sources();
+        let audio = Audio::new(0.0, true, false).unwrap();
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 360.0));
+        let mut ringed = false;
+        let mut pass = |events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |root| {
+                ui.panel(root.ctx(), 1.0, &audio, None, None);
+                ringed = focus_ring(root.ctx());
+            })
+            .drop_without_applying_deltas();
+            ringed
+        };
+        assert!(!pass(vec![]));
+        let mut seen = std::collections::HashSet::new();
+        for modifiers in [Modifiers::NONE, Modifiers::SHIFT] {
+            for _ in 0..12 {
+                pass(vec![key(egui::Key::Tab, modifiers)]);
+                // The panel scrolls over a few passes.
+                for _ in 0..30 {
+                    assert!(pass(vec![]));
+                }
+                let focus = focused(&ctx).unwrap();
+                assert!(
+                    focus.interact_rect.height() > focus.rect.height() - 1.0,
+                    "{focus:?}"
+                );
+                seen.insert(focus.id);
+            }
+        }
+        assert!(seen.len() >= 12, "{}", seen.len());
+    }
+
+    #[test]
+    fn keyboard_focus_keeps_the_immersive_controls_up() {
+        let mut ui = test_ui();
+        ui.last_activity = Instant::now().checked_sub(HIDE_AFTER).unwrap();
+        ui.navigating = true;
+        assert!(ui.awake());
+        ui.navigating = false;
+        assert!(!ui.awake());
     }
 
     #[test]

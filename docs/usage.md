@@ -20,14 +20,14 @@ Softsink draws a borderless window with a minimum size of 640x360 logical pixels
 
 Two layouts are available:
 
-- **Framed** (default): Places a fixed header bar above the video. The left side holds icon buttons for five menus: **Source**, an arrow entering a square; **Mode**, a square wave; **Scale**, a square inside a dashed outline; **Orientation**, a rectangle with rotation arrows; and **Options**, a gear. **Options** stays open while you click its toggles. The mute button and volume slider follow when the source has audio. **Mode** and **Orientation** are unavailable while no source is open. The right side holds the copy button, toggles for the immersive layout and fullscreen, and minimize, maximize, and close buttons. Drag the header bar to move the window, or double-click it to maximize or restore the window.
-- **Immersive**: Fills the entire window with video. Fullscreen always uses this layout. Moving the pointer reveals a bottom bar with buttons for the side panel, copy, framed layout, fullscreen, and close. The side panel holds **Source**, **Mode**, **Scale**, **Orientation**, and **Options**. When the source has audio, an **Audio** section appears above **Options**. The side panel stays open until you close it with its bar button, `Esc`, or a click outside the panel and bar. The bar slides away and the cursor hides 2 seconds after the last input unless the pointer rests over the bar, a menu is open, or the side panel is open. Drag the video to pan when the scaling mode allows it. To move the window on Linux, use your compositor's modifier+drag shortcut (such as `Super+drag` on GNOME); on Windows, switch to the **Framed** layout and drag the header bar.
+- **Framed** (default): Places a fixed header bar above the video. The left side holds icon buttons for five menus: **Source**, an arrow entering a square; **Mode**, a square wave; **Scale**, a square inside a dashed outline; **Orientation**, a rectangle with rotation arrows; and **Options**, a gear. **Options** stays open while you click its toggles. The mute button and volume slider follow when the source has audio. **Mode** and **Orientation** are unavailable while no source is open. The right side holds the copy button, toggles for the **Immersive** layout and fullscreen, and minimize, maximize, and close buttons. Drag the header bar to move the window, or double-click it to maximize or restore the window.
+- **Immersive**: Fills the entire window with video. Fullscreen always uses this layout. Moving the pointer or pressing `Tab` reveals a bottom bar with buttons for the side panel, copy, **Framed** layout, fullscreen, and close. The side panel holds **Source**, **Mode**, **Scale**, **Orientation**, and **Options**, with an **Audio** section above **Options** when the source has audio. The side panel stays open until you close it with its bar button, `Esc`, or a click outside the panel and bar. The bar slides away and the cursor hides 2 seconds after the last input unless the pointer rests over the bar, a control has keyboard focus, or the side panel is open. Drag the video to pan when the scaling mode allows it. To move the window on Linux, use your compositor's modifier+drag shortcut (such as `Super+drag` on GNOME); on Windows, switch to the **Framed** layout and drag the header bar.
 
 ### macOS
 
 Softsink uses the system window borders with no separate system title bar and a minimum content size of 640x360 logical pixels, including the header bar. Outside fullscreen, Softsink's header bar sits at the top of the window: the standard macOS close, minimize, and zoom buttons are at its left end, followed by the five menus and the volume controls, and the copy and fullscreen buttons are on the right. There is no **Immersive** layout button and no Softsink minimize, maximize, or close button. Drag empty space in the header bar to move the window. Double-clicking it follows **Double-click a window's title bar to** in System Settings: **Fill** fills the screen, **Zoom** zooms the window, **Minimize** minimizes it, and **Do Nothing** does nothing.
 
-The floating immersive controls appear only in fullscreen (`F11` or the fullscreen button), where the bottom bar has buttons for the side panel, copy, exit fullscreen, and close. Moving the pointer reveals the bottom bar, which hides along with the cursor 2 seconds after the last input unless the pointer rests over the bar, a menu is open, or the side panel is open. The side panel stays open until you close it with its bar button, `Esc`, or a click outside the panel and bar. In fullscreen, macOS shows its own title bar when the pointer reaches the top edge.
+The floating immersive controls appear only in fullscreen (`F11` or the fullscreen button), where the bottom bar has buttons for the side panel, copy, exit fullscreen, and close; revealing, auto-hiding, and side-panel behavior match the **Immersive** layout on Linux and Windows. In fullscreen, macOS shows its own title bar when the pointer reaches the top edge.
 
 ### Android
 
@@ -42,13 +42,16 @@ The copy button puts the current video frame on the clipboard with its rotation 
 | Linux and Windows | macOS | Action |
 | --- | --- | --- |
 | `F11` | `F11` | Toggle fullscreen (desktop only) |
-| `Esc` | `Esc` | Close an open menu, then the immersive side panel, otherwise exit fullscreen (desktop) |
+| `Esc` | `Esc` | Close an open menu, then the immersive side panel, then exit fullscreen (even while a control is focused) or clear keyboard focus outside fullscreen (desktop) |
+| `Tab` / `Shift+Tab` | `Tab` / `Shift+Tab` | Reveal and focus the floating bottom bar in immersive layouts, or move focus across controls in the header bar, bottom bar, or side panel (desktop only) |
+| Arrow keys | Arrow keys | Navigate open menus and submenus, or change the volume slider when focused (desktop only) |
+| `Enter` or `Space` | `Enter` or `Space` | Activate the focused control (desktop only) |
 | `Ctrl+C` | `Cmd+C` | Copy the current frame to the clipboard |
 | `Ctrl+=` or `Ctrl++` | `Cmd+=` or `Cmd++` | Zoom in around the center of the video area |
 | `Ctrl+-` | `Cmd+-` | Zoom out around the center of the video area |
 | `Ctrl+0` | `Cmd+0` | Reset zoom and pan |
 
-Android supports the `Ctrl` shortcuts (`Ctrl+C`, `Ctrl+=` or `Ctrl++`, `Ctrl+-`, and `Ctrl+0`) with a hardware keyboard.
+On desktop, global shortcuts continue to work while a control has keyboard focus. Android supports the `Ctrl` shortcuts (`Ctrl+C`, `Ctrl+=` or `Ctrl++`, `Ctrl+-`, and `Ctrl+0`) with a hardware keyboard.
 
 ## Scaling
 
