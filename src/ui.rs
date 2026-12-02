@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use egui::containers::menu::{MenuButton, MenuConfig, SubMenuButton};
 use egui::{
-    Align, Align2, Button, Color32, CornerRadius, CursorIcon, Event, FontData, FontDefinitions,
-    FontFamily, FontId, Frame, Id, LayerId, Margin, Order, PointerButton, Popup,
+    Align, Align2, Atom, Button, Color32, CornerRadius, CursorIcon, Event, FontData,
+    FontDefinitions, FontFamily, FontId, Frame, Id, LayerId, Margin, Order, PointerButton, Popup,
     PopupCloseBehavior, Rect, RichText, Sense, Shadow, Slider, Stroke, StrokeKind, TextStyle,
     UiBuilder, pos2, vec2,
 };
@@ -51,6 +51,12 @@ const MENU_WIDTH: f32 = 140.0;
 const CELL_WIDTH: f32 = 60.0;
 const CELL_SPACING: f32 = 4.0;
 const VOLUME_WIDTH: f32 = 96.0;
+/// Height of the panel's rows and buttons, tall enough for a fingertip.
+const ROW_HEIGHT: f32 = 30.0;
+/// Inset of a list's rows from its edge, in points.
+const LIST_MARGIN: i8 = 3;
+/// Inset of a tray's segments from its edge, in points.
+const TRAY_MARGIN: i8 = 2;
 const ICON_SIZE: f32 = 18.0;
 /// How far a touch can move, in points, and still count as a tap. A
 /// fingertip drifts further during a tap than egui's mouse default allows.
@@ -80,6 +86,13 @@ const BORDER: Stroke = Stroke {
     width: 1.0,
     color: Color32::from_rgba_premultiplied(18, 18, 18, 18),
 };
+/// The edge of the dialog, the panel, the bar, and the menus.
+const HAIRLINE: Stroke = Stroke {
+    width: 1.0,
+    color: Color32::from_rgba_premultiplied(14, 14, 14, 14),
+};
+/// The fill of lists and trays, a step above the surface they sit on.
+const INSET: Color32 = Color32::from_rgba_premultiplied(8, 8, 8, 8);
 const SHADOW: Shadow = Shadow {
     offset: [0, 4],
     blur: 18,
@@ -655,7 +668,7 @@ impl Ui {
                 // through its text.
                 Frame::new()
                     .fill(RAISED)
-                    .stroke(Stroke::new(BORDER.width, Color32::from_white_alpha(14)))
+                    .stroke(HAIRLINE)
                     .corner_radius(16)
                     .shadow(Shadow {
                         offset: [0, 12],
@@ -837,7 +850,15 @@ impl Ui {
                         .inner;
                     [menus, buttons]
                 });
-                self.title_bar = Some((ui.max_rect() + frame.inner_margin, controls.inner));
+                let header = ui.max_rect() + frame.inner_margin;
+                // A hairline parts the header from the video and the menus
+                // that open over it.
+                ui.painter().hline(
+                    header.x_range(),
+                    header.bottom() - HAIRLINE.width / 2.0,
+                    HAIRLINE,
+                );
+                self.title_bar = Some((header, controls.inner));
                 // Only a press on empty header space moves the window, not
                 // one that starts on a control and drags off it.
                 let origin = ui.input(|input| input.pointer.press_origin());
@@ -885,8 +906,8 @@ impl Ui {
         audio: &Audio,
         geometry: Option<Geometry>,
     ) -> Rect {
-        // The theme already styles menus, so egui's menu style is not applied.
-        let config = MenuConfig::new().style(|_: &mut egui::Style| {});
+        // The menus take the panel's card in place of egui's menu style.
+        let config = MenuConfig::new().style(menu_style);
         egui::MenuBar::new()
             .style(|_: &mut egui::Style| {})
             .config(config)
@@ -904,13 +925,12 @@ impl Ui {
                 });
                 icon_menu(ui, icon::RESIZE, |ui| {
                     ui.set_min_width(MENU_WIDTH);
-                    self.scales(ui, geometry);
+                    self.scales(ui, geometry, None);
                     self.reset_zoom(ui, geometry);
                 });
                 ui.add_enabled_ui(self.status.device.is_some(), |ui| {
                     icon_menu(ui, icon::DEVICE_ROTATE, |ui| {
-                        ui.set_min_width(MENU_WIDTH);
-                        self.orientations(ui);
+                        self.orientations(ui, MENU_WIDTH);
                     });
                 });
                 // The options menu stays open so several options can change in one visit.
@@ -942,7 +962,7 @@ impl Ui {
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, y))
             .constrain(false)
             .show(ctx, |ui| {
-                overlay_frame().inner_margin(6).show(ui, |ui| {
+                card_frame().inner_margin(6).show(ui, |ui| {
                     // A settings error covers the bar, so its controls only
                     // look disabled here.
                     if self.settings_error.is_some() {
@@ -959,6 +979,11 @@ impl Ui {
                             }
                         }
                         self.copy_button(ui, video);
+                        // A rule sets the window's actions apart from the
+                        // video's.
+                        if self.shell != Shell::Mobile {
+                            ui.separator();
+                        }
                         match self.shell {
                             Shell::Custom => {
                                 if icon_button(ui, icon::APP_WINDOW, false).clicked() {
@@ -1015,8 +1040,8 @@ impl Ui {
             .max()
             .unwrap_or(0) as f32;
         let table = columns * CELL_WIDTH + (columns - 1.0).max(0.0) * CELL_SPACING;
-        let width =
-            PANEL_WIDTH.max(table + ctx.global_style().spacing.indent + 2.0 * PANEL_PADDING);
+        let inset = ctx.global_style().spacing.indent + 2.0 * f32::from(LIST_MARGIN);
+        let width = PANEL_WIDTH.max(table + inset + 2.0 * PANEL_PADDING);
         let x = screen.right() - (width + PANEL_MARGIN) * shown;
         // The panel stops above the bar wherever the two would overlap.
         let bottom = bar
@@ -1027,40 +1052,35 @@ impl Ui {
             .fixed_pos(pos2(x, screen.top() + PANEL_MARGIN))
             .constrain(false)
             .show(ctx, |ui| {
-                overlay_frame().inner_margin(PANEL_PADDING).show(ui, |ui| {
+                card_frame().inner_margin(PANEL_PADDING).show(ui, |ui| {
                     ui.set_width(width - 2.0 * PANEL_PADDING);
                     ui.set_max_height((bottom - screen.top() - 2.0 * PANEL_MARGIN - 24.0).max(0.0));
                     // The panel shrinks as far as needed to stay clear of the bar.
                     egui::ScrollArea::vertical()
                         .min_scrolled_height(0.0)
                         .show(ui, |ui| {
-                            section(ui, "Source");
-                            self.sources(ui);
-                            ui.add_space(8.0);
-                            section(ui, "Mode");
-                            self.mode_list(ui);
-                            ui.add_space(8.0);
-                            section(ui, "Scale");
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().button_padding.x = 8.0;
-                                self.scales(ui, geometry);
-                            });
+                            heading(ui, "Source");
+                            list(ui, |ui| self.sources(ui));
+                            if !self.status.modes.is_empty() {
+                                heading(ui, "Mode");
+                                self.mode_list(ui);
+                            }
+                            heading(ui, "Scale");
+                            let width = ui.available_width();
+                            self.scales(ui, geometry, Some(width));
                             self.reset_zoom(ui, geometry);
-                            ui.add_space(8.0);
-                            section(ui, "Orientation");
-                            self.orientations(ui);
-                            ui.add_space(8.0);
+                            heading(ui, "Orientation");
+                            self.orientations(ui, width);
                             let readings = audio.readings();
                             if readings.available || readings.unavailable {
-                                section(ui, "Audio");
+                                heading(ui, "Audio");
                                 ui.horizontal(|ui| {
                                     let unavailable = readings.unavailable;
                                     self.audio_controls(ui, audio, f32::INFINITY, unavailable);
                                 });
-                                ui.add_space(8.0);
                             }
-                            section(ui, "Options");
-                            self.options(ui, audio);
+                            heading(ui, "Options");
+                            list(ui, |ui| self.options(ui, audio));
                         });
                 });
             })
@@ -1092,12 +1112,12 @@ impl Ui {
     }
 
     fn sources(&mut self, ui: &mut egui::Ui) {
+        if self.status.devices.is_empty() {
+            empty_row(ui, "No Sources Found");
+        }
         for source in &self.status.devices {
             let current = self.status.device.as_ref() == Some(source);
-            if ui
-                .add(Button::selectable(current, &source.name).truncate())
-                .clicked()
-            {
+            if ui.add(choice(current, &source.name).truncate()).clicked() {
                 if !current {
                     let _ = self.commands.send(Command::Device(source.clone()));
                 }
@@ -1110,49 +1130,25 @@ impl Ui {
     }
 
     fn options(&mut self, ui: &mut egui::Ui, audio: &Audio) {
-        if ui
-            .add(Button::selectable(
-                self.settings.stats_visible,
-                "Show Stats",
-            ))
-            .clicked()
-        {
+        if switch(ui, self.settings.stats_visible, "Show Stats") {
             self.settings.stats_visible = !self.settings.stats_visible;
             self.save_settings();
         }
-        if ui
-            .add(Button::selectable(
-                self.settings.keep_screen_awake,
-                "Keep Screen Awake",
-            ))
-            .clicked()
-        {
+        if switch(ui, self.settings.keep_screen_awake, "Keep Screen Awake") {
             self.settings.keep_screen_awake = !self.settings.keep_screen_awake;
             self.save_settings();
             self.update_inhibition();
         }
-        if ui
-            .add(Button::selectable(
-                self.settings.audio_mute_playback_on_connect,
-                "Mute Playback on Connect",
-            ))
-            .clicked()
-        {
-            self.settings.audio_mute_playback_on_connect =
-                !self.settings.audio_mute_playback_on_connect;
+        let mute = self.settings.audio_mute_playback_on_connect;
+        if switch(ui, mute, "Mute Playback on Connect") {
+            self.settings.audio_mute_playback_on_connect = !mute;
             self.save_settings();
         }
-        if ui
-            .add(Button::selectable(
-                self.settings.audio_software_controls_only,
-                "Force Software Volume",
-            ))
-            .clicked()
-        {
-            self.settings.audio_software_controls_only =
-                !self.settings.audio_software_controls_only;
+        let forced = self.settings.audio_software_controls_only;
+        if switch(ui, forced, "Force Software Volume") {
+            self.settings.audio_software_controls_only = !forced;
             self.save_settings();
-            audio.force_software(self.settings.audio_software_controls_only);
+            audio.force_software(!forced);
         }
     }
 
@@ -1193,6 +1189,8 @@ impl Ui {
             if clicked {
                 muted = !muted;
             }
+            // The level fills the slider's track in the accent.
+            ui.visuals_mut().selection.bg_fill = ACCENT;
             ui.spacing_mut().slider_width = width.min(ui.available_width());
             let slider = volume_slider(ui, &mut volume, readings.muted_on_connect);
             if slider.drag_started() {
@@ -1237,20 +1235,34 @@ impl Ui {
         });
     }
 
-    fn scales(&mut self, ui: &mut egui::Ui, geometry: Option<Geometry>) {
+    /// Shows the scales as a tray `tray` wide, or as rows of a menu without
+    /// one. The current scale names the zoom while the view is zoomed.
+    fn scales(&mut self, ui: &mut egui::Ui, geometry: Option<Geometry>, tray: Option<f32>) {
         let zoom = geometry.and_then(|geometry| geometry.zoom_label(self.view));
-        for scale in Scale::ALL {
-            let selected = self.settings.video_scale_mode == scale;
-            let label = if selected {
-                zoom.as_deref().unwrap_or(scale.name())
-            } else {
-                scale.name()
-            };
-            if ui.add(Button::selectable(selected, label)).clicked() && !selected {
-                self.settings.video_scale_mode = scale;
-                self.view = View::default();
-                self.save_settings();
+        let current = self.settings.video_scale_mode;
+        let labels = Scale::ALL.map(|scale| match &zoom {
+            Some(zoom) if scale == current => zoom.as_str(),
+            _ => scale.name(),
+        });
+        let selected = Scale::ALL.iter().position(|&scale| scale == current);
+        let picked = match tray {
+            Some(width) => segments(ui, &labels, selected, width),
+            None => {
+                let mut picked = None;
+                for (index, label) in labels.iter().enumerate() {
+                    if ui.add(choice(selected == Some(index), label)).clicked() {
+                        picked = Some(index);
+                    }
+                }
+                picked
             }
+        };
+        if let Some(scale) = picked.map(|index| Scale::ALL[index])
+            && scale != current
+        {
+            self.settings.video_scale_mode = scale;
+            self.view = View::default();
+            self.save_settings();
         }
     }
 
@@ -1264,29 +1276,37 @@ impl Ui {
         }
     }
 
-    fn orientations(&mut self, ui: &mut egui::Ui) {
+    /// Shows the rotations as a tray over the two flips, all at least
+    /// `width` wide.
+    fn orientations(&mut self, ui: &mut egui::Ui, width: f32) {
         let current = self.orientation();
         let mut orientation = current;
         ui.add_enabled_ui(self.status.device.is_some(), |ui| {
+            let flips = [
+                ("Flip Horizontal", &mut orientation.flip_horizontal),
+                ("Flip Vertical", &mut orientation.flip_vertical),
+            ];
+            let gap = ui.spacing().item_spacing.x;
+            let flip_width = flips
+                .iter()
+                .map(|(label, _)| button_width(ui, label))
+                .fold(0.0, f32::max);
+            let width = width.max(2.0 * flip_width + gap);
+            let rotations = Rotation::ALL.map(Rotation::label);
+            let selected = Rotation::ALL
+                .iter()
+                .position(|&rotation| rotation == orientation.rotation);
+            if let Some(index) = segments(ui, &rotations, selected, width) {
+                orientation.rotation = Rotation::ALL[index];
+            }
             ui.horizontal(|ui| {
-                for rotation in Rotation::ALL {
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = INSET;
+                for (label, flipped) in flips {
+                    let size = vec2((width - gap) / 2.0, ROW_HEIGHT);
                     if ui
-                        .add(Button::selectable(
-                            orientation.rotation == rotation,
-                            rotation.label(),
-                        ))
+                        .add(Button::new(label).selected(*flipped).min_size(size))
                         .clicked()
                     {
-                        orientation.rotation = rotation;
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                for (label, flipped) in [
-                    ("Flip Horizontal", &mut orientation.flip_horizontal),
-                    ("Flip Vertical", &mut orientation.flip_vertical),
-                ] {
-                    if ui.add(Button::selectable(*flipped, label)).clicked() {
                         *flipped = !*flipped;
                     }
                 }
@@ -1324,19 +1344,28 @@ impl Ui {
         }
     }
 
+    /// Shows a row per frame size that opens on its mode table, the size of
+    /// the current mode in the accent.
     fn mode_list(&mut self, ui: &mut egui::Ui) {
         let current = self.status.mode;
-        for size in sizes(&self.status.modes) {
-            let selected = current.is_some_and(|mode| [mode.width, mode.height] == size);
-            egui::CollapsingHeader::new(format!("{}x{}", size[0], size[1]))
-                .id_salt(size)
-                .default_open(selected)
-                .show(ui, |ui| {
-                    ui.push_id(egui::IdSalt::new(&self.status.device), |ui| {
-                        self.mode_grid(ui, size, current);
+        list(ui, |ui| {
+            ui.visuals_mut().collapsing_header_frame = true;
+            for size in sizes(&self.status.modes) {
+                let selected = current.is_some_and(|mode| [mode.width, mode.height] == size);
+                let mut label = RichText::new(format!("{}x{}", size[0], size[1]));
+                if selected {
+                    label = label.color(ACCENT);
+                }
+                egui::CollapsingHeader::new(label)
+                    .id_salt(size)
+                    .default_open(selected)
+                    .show(ui, |ui| {
+                        ui.push_id(egui::IdSalt::new(&self.status.device), |ui| {
+                            self.mode_grid(ui, size, current);
+                        });
                     });
-                });
-        }
+            }
+        });
     }
 
     /// Shows the modes of one frame size as a table with a column per pixel
@@ -1353,8 +1382,13 @@ impl Ui {
         let mut rates: Vec<_> = modes.iter().map(|mode| rate(*mode)).collect();
         rates.sort_by(|a, b| b.total_cmp(a));
         rates.dedup();
+        // Every mode is a cell with a fill of its own, as tall as a tray's
+        // segments, so the table reads as a grid with gaps where a format
+        // lacks a rate.
+        ui.visuals_mut().widgets.inactive.weak_bg_fill = INSET;
+        ui.spacing_mut().interact_size.y = ROW_HEIGHT - 2.0 * f32::from(TRAY_MARGIN);
         egui::Grid::new(("modes", size))
-            .spacing(vec2(CELL_SPACING, 2.0))
+            .spacing(vec2(CELL_SPACING, CELL_SPACING))
             .show(ui, |ui| {
                 for format in &formats {
                     let label = egui::Label::new(RichText::new(format.name()).small().color(WEAK));
@@ -1370,7 +1404,8 @@ impl Ui {
                             ui.label("");
                             continue;
                         };
-                        let button = Button::selectable(current == Some(mode), fps.to_string())
+                        let button = Button::new(fps.to_string())
+                            .selected(current == Some(mode))
                             .min_size(vec2(CELL_WIDTH, 0.0));
                         if ui.add(button).clicked()
                             && current != Some(mode)
@@ -1627,6 +1662,110 @@ fn section(ui: &mut egui::Ui, title: &str) {
     ui.label(RichText::new(title).small().color(WEAK));
 }
 
+/// Titles a group of the panel's controls, apart from the group above it.
+fn heading(ui: &mut egui::Ui, title: &str) {
+    if ui.cursor().top() > ui.max_rect().top() {
+        ui.add_space(8.0);
+    }
+    ui.label(RichText::new(title).size(12.0).color(MUTED));
+}
+
+/// Shows rows in one rounded inset, each row the full width and tall
+/// enough for a fingertip.
+fn list(ui: &mut egui::Ui, rows: impl FnOnce(&mut egui::Ui)) {
+    Frame::new()
+        .fill(INSET)
+        .corner_radius(10)
+        .inner_margin(LIST_MARGIN)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().interact_size.y = ROW_HEIGHT;
+            ui.with_layout(egui::Layout::top_down_justified(Align::Min), rows);
+        });
+}
+
+/// A row that stands in for the rows of an empty list.
+fn empty_row(ui: &mut egui::Ui, text: &str) {
+    Frame::new()
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| ui.label(RichText::new(text).color(WEAK)));
+}
+
+/// A row of a single choice, tinted and checked while `selected`.
+fn choice(selected: bool, label: &str) -> Button<'_> {
+    let button = Button::selectable(selected, label);
+    if selected {
+        let font = FontId::new(ICON_SIZE - 4.0, FontFamily::Name(ICON_FONT.into()));
+        button.right_text(RichText::new(icon::CHECK).font(font))
+    } else {
+        button
+    }
+}
+
+/// Shows an option as a row with a switch at its end, and returns whether
+/// the row was clicked.
+fn switch(ui: &mut egui::Ui, on: bool, label: &str) -> bool {
+    let knob = egui::IdSalt::new("switch");
+    let row = Button::new(label)
+        .right_text(Atom::custom(knob, vec2(28.0, 16.0)))
+        .gap(8.0)
+        .atom_ui(ui);
+    row.response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), on, label));
+    if let Some(rect) = row.rect(knob) {
+        let shown = ui.ctx().animate_bool(row.response.id, on);
+        let track = Color32::from_white_alpha(40).lerp_to_gamma(ACCENT, shown);
+        let radius = rect.height() / 2.0;
+        let x = egui::lerp(rect.left() + radius..=rect.right() - radius, shown);
+        let painter = ui.painter();
+        painter.rect_filled(rect, radius, track);
+        painter.circle_filled(pos2(x, rect.center().y), radius - 2.5, TEXT);
+    }
+    row.response.clicked()
+}
+
+/// Shows mutually exclusive choices as the segments of one tray `width`
+/// wide, and returns the index of the one clicked. The segments share out
+/// whatever width their labels leave.
+fn segments(
+    ui: &mut egui::Ui,
+    labels: &[&str],
+    selected: Option<usize>,
+    width: f32,
+) -> Option<usize> {
+    let mut picked = None;
+    Frame::new()
+        .fill(INSET)
+        .corner_radius(10)
+        .inner_margin(TRAY_MARGIN)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let widths: Vec<_> = labels.iter().map(|label| button_width(ui, label)).collect();
+            let gaps = (labels.len() as f32 - 1.0) * ui.spacing().item_spacing.x;
+            let spare = width - 2.0 * f32::from(TRAY_MARGIN) - gaps - widths.iter().sum::<f32>();
+            let extra = (spare / labels.len() as f32).max(0.0);
+            let height = ROW_HEIGHT - 2.0 * f32::from(TRAY_MARGIN);
+            ui.horizontal(|ui| {
+                for (index, (label, width)) in labels.iter().zip(widths).enumerate() {
+                    let segment = Button::selectable(selected == Some(index), *label)
+                        .min_size(vec2(width + extra, height));
+                    if ui.add(segment).clicked() {
+                        picked = Some(index);
+                    }
+                }
+            });
+        });
+    picked
+}
+
+/// The width of a text button labelled `label`.
+fn button_width(ui: &egui::Ui, label: &str) -> f32 {
+    let font = TextStyle::Button.resolve(ui.style());
+    let text = ui.painter().layout_no_wrap(label.into(), font, TEXT);
+    text.size().x + 2.0 * ui.spacing().button_padding.x
+}
+
 /// Shows a filled dialog button at least `width` wide, in the accent when it
 /// is the `primary` action, and ringed while it has keyboard focus.
 fn action(ui: &mut egui::Ui, label: &str, primary: bool, width: f32) -> egui::Response {
@@ -1664,6 +1803,21 @@ fn action(ui: &mut egui::Ui, label: &str, primary: bool, width: f32) -> egui::Re
         response
     })
     .inner
+}
+
+/// The opaque raised card of the panel and the bar, like the dialog's.
+fn card_frame() -> Frame {
+    Frame::new()
+        .fill(RAISED)
+        .stroke(HAIRLINE)
+        .corner_radius(14)
+        .shadow(SHADOW)
+}
+
+/// Gives the menus the fill and edge of the panel's card.
+fn menu_style(style: &mut egui::Style) {
+    style.visuals.window_fill = RAISED;
+    style.visuals.window_stroke = HAIRLINE;
 }
 
 fn overlay_frame() -> Frame {
