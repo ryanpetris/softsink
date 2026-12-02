@@ -301,12 +301,26 @@ impl Device {
             functions,
             microframes,
             &mut self.held,
-            |function| {
-                let interfaces = usbfs::Interfaces::audio(self.file.try_clone()?);
-                interfaces.claim_interface(function.control.interface, Some(function))?;
-                Ok(Arc::new(interfaces))
+            |function, held, incumbent| {
+                let interfaces = match held {
+                    Some(held) => Arc::clone(held),
+                    None => {
+                        let interfaces = usbfs::Interfaces::audio(self.file.try_clone()?);
+                        interfaces.claim_interface(
+                            function.control.interface,
+                            Some(&function),
+                            incumbent.is_none(),
+                        )?;
+                        Arc::new(interfaces)
+                    }
+                };
+                let (input, level) = probe_function(&interfaces, function, microframes, incumbent)?;
+                Ok((
+                    input.format.preference(input.rate),
+                    (input, level),
+                    interfaces,
+                ))
             },
-            |interfaces, function| probe_function(interfaces, function, microframes),
         )
     }
 }
@@ -315,10 +329,13 @@ fn probe_function(
     interfaces: &Arc<usbfs::Interfaces>,
     mut function: uac::Function,
     microframes: bool,
-) -> io::Result<(Input, Option<InputLevel>)> {
+    incumbent: Option<uac::Preference>,
+) -> Result<(Input, Option<InputLevel>), uac::OpenError<Arc<usbfs::Interfaces>>> {
     let mut clocks = HashMap::new();
     let mut candidates = Vec::new();
     let mut failure = None;
+    // Clock reads can fail while only the control interface is claimed.
+    let mut reusable_claims = true;
     let ac = &function.control;
     let file = &interfaces.file;
     for (index, format) in function.formats.iter().enumerate() {
@@ -356,16 +373,24 @@ fn probe_function(
             candidates.push((index, rate));
         }
     }
-    candidates.sort_by_key(|&(index, rate)| function.formats[index].preference(rate));
+    candidates.sort_by_key(|&(index, rate)| function.formats[index].preference(rate.capture));
     for (index, selected) in candidates {
         let format = &function.formats[index];
+        if incumbent.is_some_and(|rank| rank <= format.preference(selected.capture)) {
+            break;
+        }
         let endpoint = format.endpoint;
-        if let Err(error) = interfaces.claim_stream(endpoint.interface, &function) {
+        let claim = interfaces.claim_stream(endpoint.interface, &function, incumbent.is_none());
+        reusable_claims = claim.is_ok();
+        if let Err(error) = claim {
             uac::remember_error(&mut failure, error);
             continue;
         }
         let clock = clocks.get(&format.terminal).and_then(Option::as_ref);
         match configure(file, format, selected, clock, microframes) {
+            Ok(rate) if incumbent.is_some_and(|rank| rank <= format.preference(rate)) => {
+                let _ = usbfs::alternate(file, endpoint.interface, 0);
+            }
             Ok(rate) => {
                 let format = function.formats.swap_remove(index);
                 let level = InputLevel::open(interfaces, function.control, format.terminal);
@@ -384,7 +409,10 @@ fn probe_function(
             }
         }
     }
-    Err(failure.unwrap_or_else(|| unsupported("No supported USB PCM capture format")))
+    Err(uac::OpenError {
+        error: failure.unwrap_or_else(|| unsupported("No supported USB PCM capture format")),
+        claims: reusable_claims.then(|| Arc::clone(interfaces)),
+    })
 }
 
 pub struct Input {

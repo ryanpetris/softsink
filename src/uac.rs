@@ -88,6 +88,8 @@ pub struct Format {
     pub endpoint_rate_control: bool,
 }
 
+pub type Preference = ((bool, bool, u32), bool, bool, usize, u8);
+
 impl Format {
     fn interval_us(&self, microframes: bool) -> usize {
         let base = if microframes { 125 } else { 1000 };
@@ -174,9 +176,9 @@ impl Format {
         })
     }
 
-    pub fn preference(&self, rate: Rate) -> ((bool, bool, u32), bool, bool, usize, u8) {
+    pub fn preference(&self, capture_rate: u32) -> Preference {
         (
-            rate_preference(rate.capture),
+            rate_preference(capture_rate),
             self.channels != 2,
             self.bits != 16,
             self.endpoint.capacity,
@@ -324,12 +326,29 @@ pub struct Function {
     pub formats: Vec<Format>,
 }
 
+pub struct OpenError<C> {
+    pub error: io::Error,
+    pub claims: Option<C>,
+}
+
+impl<C> From<io::Error> for OpenError<C> {
+    fn from(error: io::Error) -> Self {
+        Self {
+            error,
+            claims: None,
+        }
+    }
+}
+
 pub fn try_functions<C, T>(
     functions: Vec<Function>,
     microframes: bool,
     held: &mut Option<(u8, C)>,
-    mut claim: impl FnMut(&Function) -> io::Result<C>,
-    mut probe: impl FnMut(&C, Function) -> io::Result<T>,
+    mut open: impl FnMut(
+        Function,
+        Option<&C>,
+        Option<Preference>,
+    ) -> Result<(Preference, T, C), OpenError<C>>,
 ) -> io::Result<T> {
     // UAC2 clocks are readable only after claiming the control. Rank each
     // function by the best rate its descriptors and endpoint capacity allow.
@@ -349,7 +368,7 @@ pub fn try_functions<C, T>(
                         Version::One => format.rates.as_slice(),
                         Version::Two => &any_rate,
                     };
-                    Some(format.preference(format.rate(ranges, microframes, (1, 1))?))
+                    Some(format.preference(format.rate(ranges, microframes, (1, 1))?.capture))
                 })
                 .min()?;
             let new_claim = held
@@ -358,30 +377,43 @@ pub fn try_functions<C, T>(
             Some(((new_claim, best), function))
         })
         .collect();
+    let sole_candidate = candidates.len() == 1;
     candidates.sort_by_key(|(priority, _)| *priority);
+    let mut best = None;
     let mut failure = None;
-    for (_, function) in candidates {
-        let control = function.control.interface;
-        if held.as_ref().is_none_or(|(id, _)| *id != control) {
-            // Drop all USB claims and restore this function before probing the next one.
-            *held = None;
-            match claim(&function) {
-                Ok(claims) => *held = Some((control, claims)),
-                Err(error) => {
-                    remember_error(&mut failure, error);
-                    continue;
-                }
-            }
+    for ((new_claim, bound), function) in candidates {
+        let incumbent = best.as_ref().map(|(rank, _)| *rank);
+        if incumbent.is_some_and(|rank| rank <= bound) {
+            break;
         }
-        match probe(&held.as_ref().unwrap().1, function) {
-            Ok(input) => return Ok(input),
-            Err(error) => {
-                if error.kind() == ErrorKind::Unsupported {
-                    *held = None;
+        let control = function.control.interface;
+        if new_claim && incumbent.is_none() {
+            // Release a failed retry before claiming another function for capture.
+            *held = None;
+        }
+        let retry = held
+            .as_ref()
+            .filter(|(id, _)| *id == control)
+            .map(|(_, claims)| claims);
+        match open(function, retry, incumbent) {
+            Ok((rank, input, claims)) if incumbent.is_none_or(|previous| rank < previous) => {
+                best = Some((rank, input));
+                *held = Some((control, claims));
+            }
+            Ok(_) => {}
+            Err(OpenError { error, claims }) => {
+                // A new claim would move this function to the front on retry.
+                if !new_claim || sole_candidate {
+                    *held = claims
+                        .filter(|_| error.kind() != ErrorKind::Unsupported)
+                        .map(|claims| (control, claims));
                 }
                 remember_error(&mut failure, error);
             }
         }
+    }
+    if let Some((_, input)) = best {
+        return Ok(input);
     }
     Err(failure.unwrap_or_else(|| {
         io::Error::new(
@@ -985,6 +1017,23 @@ pub fn slider_to_db(slider: f32, min: i16, max: i16) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Claim<'a>(u8, &'a RefCell<BTreeSet<u8>>);
+
+    impl<'a> Claim<'a> {
+        fn new(control: u8, live: &'a RefCell<BTreeSet<u8>>) -> Self {
+            assert!(live.borrow_mut().insert(control));
+            Self(control, live)
+        }
+    }
+
+    impl Drop for Claim<'_> {
+        fn drop(&mut self) {
+            assert!(self.1.borrow_mut().remove(&self.0));
+        }
+    }
 
     fn bytes(descriptors: &[&[u8]]) -> Vec<u8> {
         descriptors
@@ -1120,7 +1169,7 @@ mod tests {
         );
         let mut formats: Vec<_> = function.formats.iter().collect();
         formats.sort_by_key(|format| {
-            format.preference(format.rate(&format.rates, false, (1, 1)).unwrap())
+            format.preference(format.rate(&format.rates, false, (1, 1)).unwrap().capture)
         });
         assert_eq!(formats.len(), 2);
         assert_eq!(
@@ -1284,20 +1333,21 @@ mod tests {
             two_functions(),
             true,
             &mut None,
-            |function| {
+            |function, _, incumbent| {
+                assert!(incumbent.is_none());
                 let id = function.control.interface;
                 attempts.push(id);
                 DriverRestore::default().detach(
-                    function,
+                    &function,
                     id,
                     |n| match n {
                         4 | 5 | 8 | 9 => Driver::Audio,
                         _ => Driver::Unbound,
                     },
                     |_| panic!("detached a shared control"),
-                )
+                )?;
+                Ok((function.formats[0].preference(48_000), (), ()))
             },
-            |_, _| Ok(()),
         )
         .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported);
@@ -1305,42 +1355,130 @@ mod tests {
     }
 
     #[test]
-    fn probes_one_function_at_a_time_and_keeps_only_the_winner() {
-        struct Claim<'a>(&'a std::cell::Cell<Option<u8>>);
-        impl Drop for Claim<'_> {
-            fn drop(&mut self) {
-                self.0.set(None);
-            }
-        }
-        for fallback in [false, true] {
-            let live = std::cell::Cell::new(None);
+    fn compares_configured_rates_and_releases_losing_claims() {
+        for (uac2_rate, uac1_rate, expected, attempts) in [
+            (48_000, Some(48_000), 8, &[8][..]),
+            (16_000, Some(48_000), 4, &[8, 4]),
+            (16_000, Some(16_000), 8, &[8, 4]),
+            (16_000, None, 8, &[8, 4]),
+        ] {
+            let mut functions = two_functions();
+            functions[0].control.version = Version::One;
+            functions[0].formats[0].rates =
+                vec![RateRange::fixed(48_000), RateRange::fixed(16_000)];
+            let live = RefCell::new(BTreeSet::new());
             let mut held = None;
             let mut probes = Vec::new();
-            let selected = try_functions(
+            let selected =
+                try_functions(functions, true, &mut held, |function, retry, incumbent| {
+                    let control = function.control.interface;
+                    probes.push(control);
+                    assert!(retry.is_none());
+                    assert_eq!(incumbent.is_none(), control == 8);
+                    let claim = Claim::new(control, &live);
+                    let rate = if control == 8 {
+                        uac2_rate
+                    } else {
+                        assert!(live.borrow().contains(&8));
+                        uac1_rate.ok_or_else(|| io::Error::other("stream unavailable"))?
+                    };
+                    Ok((function.formats[0].preference(rate), control, claim))
+                })
+                .unwrap();
+            assert_eq!(probes, attempts);
+            assert_eq!(selected, expected);
+            assert_eq!(*live.borrow(), [expected].into());
+            drop(held);
+            assert!(live.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn retries_in_advertised_order_until_a_function_opens() {
+        let live = RefCell::new(BTreeSet::new());
+        let mut held = None;
+        let mut attempts = Vec::new();
+        for recovering in [false, true] {
+            let result = try_functions(
                 two_functions(),
                 true,
                 &mut held,
-                |function| {
-                    assert_eq!(live.replace(Some(function.control.interface)), None);
-                    Ok(Claim(&live))
-                },
-                |_, function| {
+                |function, retry, incumbent| {
                     let control = function.control.interface;
-                    assert_eq!(live.get(), Some(control));
-                    probes.push(control);
-                    if fallback && control == 8 {
-                        Err(io::Error::other("clock unavailable"))
+                    attempts.push(control);
+                    assert!(retry.is_none());
+                    assert!(incumbent.is_none());
+                    assert!(live.borrow().is_empty());
+                    let claim = Claim::new(control, &live);
+                    if recovering {
+                        Ok((function.formats[0].preference(48_000), (), claim))
                     } else {
-                        Ok(control)
+                        Err(OpenError {
+                            error: io::Error::from(ErrorKind::WouldBlock),
+                            claims: Some(claim),
+                        })
                     }
                 },
-            )
-            .unwrap();
-            assert_eq!(probes, if fallback { &[8, 4][..] } else { &[8][..] });
-            assert_eq!(live.get(), Some(selected));
-            drop(held);
-            assert_eq!(live.get(), None);
+            );
+            if recovering {
+                result.unwrap();
+                assert_eq!(*live.borrow(), [8].into());
+            } else {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::WouldBlock);
+                assert!(held.is_none());
+                assert!(live.borrow().is_empty());
+            }
         }
+        assert_eq!(attempts, [8, 4, 8]);
+    }
+
+    #[test]
+    fn keeps_the_sole_viable_claim_through_initial_probe_failures() {
+        let live = RefCell::new(BTreeSet::new());
+        let mut held = None;
+        let mut claim_count = 0;
+        for outcome in [
+            Err(ErrorKind::WouldBlock),
+            Err(ErrorKind::TimedOut),
+            Ok(()),
+            Err(ErrorKind::Unsupported),
+        ] {
+            let mut functions = two_functions();
+            functions[0].formats.clear();
+            let result = try_functions(functions, true, &mut held, |function, retry, incumbent| {
+                assert!(incumbent.is_none());
+                let claim = retry.cloned().unwrap_or_else(|| {
+                    claim_count += 1;
+                    Rc::new(Claim::new(function.control.interface, &live))
+                });
+                match outcome {
+                    Ok(()) => Ok((function.formats[0].preference(48_000), (), claim)),
+                    Err(kind) => Err(OpenError {
+                        error: io::Error::from(kind),
+                        claims: Some(claim),
+                    }),
+                }
+            });
+            assert_eq!(result.map_err(|error| error.kind()), outcome);
+            assert_eq!(held.is_none(), outcome == Err(ErrorKind::Unsupported));
+            assert_eq!(live.borrow().is_empty(), held.is_none());
+        }
+        assert_eq!(claim_count, 1);
+    }
+
+    #[test]
+    fn releases_a_reused_claim_if_claiming_the_stream_fails() {
+        let mut held = Some((4, ()));
+        let mut functions = two_functions();
+        functions.retain(|function| function.control.interface == 4);
+        let result: io::Result<()> =
+            try_functions(functions, true, &mut held, |_, retry, incumbent| {
+                assert!(retry.is_some());
+                assert!(incumbent.is_none());
+                Err(io::Error::from(ErrorKind::ResourceBusy).into())
+            });
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::ResourceBusy);
+        assert!(held.is_none());
     }
 
     #[test]
@@ -1488,7 +1626,7 @@ mod tests {
                 .filter_map(|(index, format)| {
                     Some((index, format.rate(&format.rates, false, (1, 1))?))
                 })
-                .min_by_key(|&(index, rate)| formats[index].preference(rate))
+                .min_by_key(|&(index, rate)| formats[index].preference(rate.capture))
         };
         assert_eq!(
             select(&formats).unwrap(),

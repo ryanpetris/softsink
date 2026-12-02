@@ -203,7 +203,7 @@ impl Interfaces {
             .into_iter()
             .chain([stream])
         {
-            interfaces.claim_interface(id, None)?;
+            interfaces.claim_interface(id, None, true)?;
         }
         Ok(interfaces)
     }
@@ -214,7 +214,12 @@ impl Interfaces {
         interfaces
     }
 
-    pub fn claim_stream(&self, stream: u8, function: &crate::uac::Function) -> io::Result<()> {
+    pub fn claim_stream(
+        &self,
+        stream: u8,
+        function: &crate::uac::Function,
+        allow_detach: bool,
+    ) -> io::Result<()> {
         let mut claims = self.claims.lock().unwrap();
         if let Some(index) = claims
             .claimed
@@ -229,21 +234,27 @@ impl Interfaces {
             claims.claimed.remove(index);
         }
         drop(claims);
-        self.claim_interface(stream, Some(function))
+        self.claim_interface(stream, Some(function), allow_detach)
     }
 
     pub fn claim_interface(
         &self,
         id: u8,
         function: Option<&crate::uac::Function>,
+        allow_detach: bool,
     ) -> io::Result<()> {
         let mut claims = self.claims.lock().unwrap();
         if claims.claimed.contains(&id) {
             return Ok(());
         }
+        // Cloned file descriptors share usbfs claims. A comparison must also
+        // leave interfaces already claimed by the working input alone.
+        if !allow_detach && interface_driver(&self.file, id) != Driver::Unbound {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
         let claim = || interface_ioctl(&self.file, libc::_IOR::<u32>(USB, 15), id);
         if let Err(e) = claim() {
-            if e.raw_os_error() != Some(libc::EBUSY) {
+            if !allow_detach || e.raw_os_error() != Some(libc::EBUSY) {
                 return Err(e);
             }
             if let Some(function) = function {
