@@ -1,5 +1,7 @@
 use crate::uvc::{Endpoint, MAX_ISO_PACKETS, QueueSize, configuration};
+use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,17 +320,170 @@ impl CaptureHealth {
 
 pub struct Function {
     pub control: Control,
+    detach_owners: Arc<[Option<u8>; 256]>,
     pub formats: Vec<Format>,
 }
 
-pub fn audio_interfaces(bytes: &[u8], active_config: u8) -> Vec<(u8, bool)> {
-    let mut interfaces: Vec<_> = configuration(bytes, active_config)
-        .filter(|desc| desc.len() >= 9 && desc[1] == 4 && desc[5] == 1 && matches!(desc[6], 1..=3))
-        .map(|desc| (desc[2], desc[6] == 1))
+pub fn try_functions<C, T>(
+    functions: Vec<Function>,
+    microframes: bool,
+    held: &mut Option<(u8, C)>,
+    mut claim: impl FnMut(&Function) -> io::Result<C>,
+    mut probe: impl FnMut(&C, Function) -> io::Result<T>,
+) -> io::Result<T> {
+    // UAC2 clocks are readable only after claiming the control. Rank each
+    // function by the best rate its descriptors and endpoint capacity allow.
+    let any_rate = [RateRange {
+        min: 1,
+        max: u32::MAX,
+        step: 1,
+    }];
+    let mut candidates: Vec<_> = functions
+        .into_iter()
+        .filter_map(|function| {
+            let best = function
+                .formats
+                .iter()
+                .filter_map(|format| {
+                    let ranges = match function.control.version {
+                        Version::One => format.rates.as_slice(),
+                        Version::Two => &any_rate,
+                    };
+                    Some(format.preference(format.rate(ranges, microframes, (1, 1))?))
+                })
+                .min()?;
+            let new_claim = held
+                .as_ref()
+                .is_none_or(|(id, _)| *id != function.control.interface);
+            Some(((new_claim, best), function))
+        })
         .collect();
-    interfaces.sort_unstable_by_key(|&(id, control)| (id, !control));
-    interfaces.dedup_by_key(|(id, _)| *id);
-    interfaces
+    candidates.sort_by_key(|(priority, _)| *priority);
+    let mut failure = None;
+    for (_, function) in candidates {
+        let control = function.control.interface;
+        if held.as_ref().is_none_or(|(id, _)| *id != control) {
+            // Drop all USB claims and restore this function before probing the next one.
+            *held = None;
+            match claim(&function) {
+                Ok(claims) => *held = Some((control, claims)),
+                Err(error) => {
+                    remember_error(&mut failure, error);
+                    continue;
+                }
+            }
+        }
+        match probe(&held.as_ref().unwrap().1, function) {
+            Ok(input) => return Ok(input),
+            Err(error) => {
+                if error.kind() == ErrorKind::Unsupported {
+                    *held = None;
+                }
+                remember_error(&mut failure, error);
+            }
+        }
+    }
+    Err(failure.unwrap_or_else(|| {
+        io::Error::new(
+            ErrorKind::Unsupported,
+            "No supported USB PCM capture format",
+        )
+    }))
+}
+
+pub fn remember_error(previous: &mut Option<io::Error>, error: io::Error) {
+    if previous
+        .as_ref()
+        .is_none_or(|e| e.kind() == ErrorKind::Unsupported)
+        || error.kind() != ErrorKind::Unsupported
+    {
+        *previous = Some(error);
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub enum Driver {
+    Audio,
+    Unbound,
+    Other,
+    Unknown,
+}
+
+#[derive(Default)]
+pub struct DriverRestore {
+    release: BTreeSet<u8>,
+    // Reconnect the control first so its driver can claim the streams.
+    pub reconnect: BTreeSet<(bool, u8)>,
+}
+
+impl DriverRestore {
+    pub fn detach(
+        &mut self,
+        function: &Function,
+        id: u8,
+        driver: impl Fn(u8) -> Driver,
+        disconnect: impl Fn(u8) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let control = function.control.interface;
+        let mut bound = Vec::new();
+        // snd-usb-audio shares one card across the device, including quirked
+        // interfaces that the standard audio descriptors may not identify.
+        for number in 0..=u8::MAX {
+            match driver(number) {
+                Driver::Audio if function.detach_owners[usize::from(number)] == Some(control) => {
+                    bound.push(number);
+                }
+                Driver::Audio | Driver::Unknown => {
+                    return Err(io::Error::new(
+                        ErrorKind::Unsupported,
+                        "Cannot isolate the USB audio function",
+                    ));
+                }
+                Driver::Other | Driver::Unbound => {}
+            }
+        }
+        if !bound.contains(&id) {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "USB interface belongs to another driver",
+            ));
+        }
+        let result = disconnect(id);
+        // A conditional disconnect-and-claim can unbind the driver before
+        // usbfs reports a claim failure. Restore every observed unbinding.
+        let detached = result.is_ok() || driver(id) == Driver::Unbound;
+        for number in bound {
+            if !detached && driver(number) != Driver::Unbound {
+                continue;
+            }
+            self.reconnect.insert((number != control, number));
+            if number != id && number != control && driver(number) == Driver::Audio {
+                // A secondary interface can stay bound to the disconnected card.
+                self.release.insert(number);
+            } else {
+                self.release.remove(&number);
+            }
+        }
+        result
+    }
+
+    pub fn release_siblings(
+        &mut self,
+        driver: impl Fn(u8) -> Driver,
+        disconnect: impl Fn(u8) -> io::Result<()>,
+    ) {
+        for id in std::mem::take(&mut self.release) {
+            if driver(id) == Driver::Audio
+                && (0..=u8::MAX).all(|n| match driver(n) {
+                    Driver::Audio => self.reconnect.contains(&(true, n)),
+                    Driver::Unknown => false,
+                    _ => true,
+                })
+            {
+                let _ = disconnect(id);
+            }
+        }
+    }
 }
 
 pub struct Control {
@@ -480,16 +635,82 @@ struct Interface<'a> {
     descriptors: Vec<&'a [u8]>,
 }
 
+fn interface_owners(interfaces: &[Interface<'_>], associations: &[&[u8]]) -> [Option<u8>; 256] {
+    let mut owners = [None; 256];
+    let mut conflicting = [false; 256];
+    let mut uac2_subclasses = [None; 256];
+    for interface in interfaces {
+        let subclass = match (interface.subclass, interface.version) {
+            (1 | 2, Some(Version::Two)) | (3, _) => interface.subclass,
+            _ => 0,
+        };
+        let entry = uac2_subclasses[usize::from(interface.number)].get_or_insert(subclass);
+        if *entry != subclass {
+            *entry = 0;
+        }
+
+        if interface.subclass == 1
+            && interface.version == Some(Version::One)
+            && let Some(collection) = class_descriptor(interface, 1).and_then(|d| pins(d, 7))
+        {
+            for &number in collection {
+                let index = usize::from(number);
+                if owners[index]
+                    .replace(interface.number)
+                    .is_some_and(|old| old != interface.number)
+                {
+                    conflicting[index] = true;
+                }
+            }
+        }
+    }
+
+    // Every interface in a UAC2 collection belongs to exactly one IAD.
+    let mut coverage = [0u8; 256];
+    for iad in associations {
+        for count in coverage.iter_mut().skip(iad[2].into()).take(iad[3].into()) {
+            *count = count.saturating_add(1);
+        }
+    }
+    for iad in associations {
+        let first = iad[2];
+        let Some(last) = iad[3].checked_sub(1).and_then(|n| first.checked_add(n)) else {
+            continue;
+        };
+        let range = usize::from(first)..=usize::from(last);
+        let subclasses = &uac2_subclasses[range.clone()];
+        // UAC2 orders AudioControl, AudioStreaming, then MIDIStreaming.
+        if iad[4..7] == [1, 0, 0x20]
+            && subclasses[0] == Some(1)
+            && subclasses[1..].iter().all(|s| matches!(s, Some(2 | 3)))
+            && subclasses.is_sorted()
+            && coverage[range.clone()].iter().all(|&count| count == 1)
+            && owners[range.clone()].iter().all(Option::is_none)
+        {
+            // An overextended IAD can end in standalone MIDI. Only UAC1
+            // explicitly names MIDI interfaces in the control header.
+            let pcm_count = subclasses.partition_point(|&s| s != Some(3));
+            owners[range][..pcm_count].fill(Some(first));
+        }
+    }
+    for (owner, conflict) in owners.iter_mut().zip(conflicting) {
+        if conflict {
+            *owner = None;
+        }
+    }
+    owners
+}
+
 pub fn parse(bytes: &[u8], active_config: u8, microframes: bool) -> Vec<Function> {
     let mut interfaces: Vec<Interface<'_>> = Vec::new();
     let mut associations = Vec::new();
     for desc in configuration(bytes, active_config) {
         match desc[1] {
-            11 if desc.len() >= 8 => associations.push((desc[2], desc[3])),
+            11 if desc.len() >= 8 => associations.push(desc),
             4 if desc.len() >= 9 => interfaces.push(Interface {
                 number: desc[2],
                 alt: desc[3],
-                subclass: desc[6],
+                subclass: if desc[5] == 1 { desc[6] } else { 0 },
                 version: match (desc[5], desc[7]) {
                     (1, 0) => Some(Version::One),
                     (1, 0x20) => Some(Version::Two),
@@ -506,34 +727,42 @@ pub fn parse(bytes: &[u8], active_config: u8, microframes: bool) -> Vec<Function
         }
     }
 
-    let association = |interface| {
-        associations.iter().position(|&(first, count)| {
-            u8::checked_sub(interface, first).is_some_and(|offset| offset < count)
-        })
-    };
-    let control_for = |index: usize, number, version| {
-        let matching_control =
-            |ac: &&Interface<'_>| ac.subclass == 1 && ac.version == Some(version);
-        match version {
-            Version::One => interfaces.iter().filter(matching_control).find(|ac| {
-                class_descriptor(ac, 1)
-                    .and_then(|header| pins(header, 7))
-                    .is_some_and(|streams| streams.contains(&number))
-            }),
-            Version::Two => match association(number) {
-                Some(group) => interfaces
-                    .iter()
-                    .filter(matching_control)
-                    .find(|ac| association(ac.number) == Some(group)),
-                None => interfaces[..index]
-                    .iter()
-                    .rev()
-                    .filter(matching_control)
-                    .find(|ac| association(ac.number).is_none()),
-            },
+    let owners = interface_owners(&interfaces, &associations);
+    let mut detach_owners = [None; 256];
+    let mut controls = BTreeSet::new();
+    let mut roles = [None; 256];
+    let mut ambiguous = BTreeSet::new();
+    for interface in &interfaces {
+        let n = usize::from(interface.number);
+        let role = (interface.subclass, interface.version);
+        if *roles[n].get_or_insert(role) != role {
+            ambiguous.insert(n);
         }
+        match interface.subclass {
+            1 => {
+                controls.insert(interface.number);
+                detach_owners[n] = Some(interface.number);
+            }
+            2 | 3 => detach_owners[n] = owners[n],
+            _ => {}
+        }
+    }
+    let control_for = |index: usize, number: u8, version| {
+        let owner = owners[usize::from(number)];
+        let ac = match owner {
+            Some(owner) => interfaces
+                .iter()
+                .find(|i| i.number == owner && i.subclass == 1),
+            None if version == Version::Two => interfaces[..index]
+                .iter()
+                .rev()
+                .find(|i| i.subclass == 1)
+                .filter(|i| owners[usize::from(i.number)].is_none()),
+            None => None,
+        };
+        ac.filter(|i| i.version == Some(version))
     };
-    let mut functions: Vec<Function> = Vec::new();
+    let mut streams: Vec<(Control, Vec<Format>)> = Vec::new();
     for (index, interface) in interfaces
         .iter()
         .enumerate()
@@ -550,14 +779,12 @@ pub fn parse(bytes: &[u8], active_config: u8, microframes: bool) -> Vec<Function
         else {
             continue;
         };
-        if let Some(function) = functions
+        if let Some((control, formats)) = streams
             .iter_mut()
-            .find(|function| function.control.interface == ac.number)
+            .find(|(control, _)| control.interface == ac.number)
         {
-            if function.control.version == version
-                && function.control.terminal(format.terminal).is_some()
-            {
-                function.formats.push(format);
+            if control.version == version && control.terminal(format.terminal).is_some() {
+                formats.push(format);
             }
             continue;
         }
@@ -573,13 +800,40 @@ pub fn parse(bytes: &[u8], active_config: u8, microframes: bool) -> Vec<Function
                 .collect(),
         };
         if control.terminal(format.terminal).is_some() {
-            functions.push(Function {
-                control,
-                formats: vec![format],
-            });
+            streams.push((control, vec![format]));
         }
     }
-    functions
+    // Without an IAD, a capture terminal linked to the sole control identifies
+    // that PCM stream. MIDI has no matching capture terminal.
+    if controls.len() == 1 {
+        let covered = |n: u8| {
+            associations
+                .iter()
+                .any(|iad| n.checked_sub(iad[2]).is_some_and(|offset| offset < iad[3]))
+        };
+        for (control, formats) in &streams {
+            if control.version == Version::Two && !covered(control.interface) {
+                for format in formats {
+                    let n = format.endpoint.interface;
+                    if !covered(n) {
+                        detach_owners[usize::from(n)] = Some(control.interface);
+                    }
+                }
+            }
+        }
+    }
+    for n in ambiguous {
+        detach_owners[n] = None;
+    }
+    let detach_owners = Arc::new(detach_owners);
+    streams
+        .into_iter()
+        .map(|(control, formats)| Function {
+            control,
+            formats,
+            detach_owners: Arc::clone(&detach_owners),
+        })
+        .collect()
 }
 
 fn class_descriptor<'a>(interface: &Interface<'a>, subtype: u8) -> Option<&'a [u8]> {
@@ -739,6 +993,29 @@ mod tests {
             .collect()
     }
 
+    fn detach(function: &Function, id: u8, before: &[u8], after: &[u8]) -> DriverRestore {
+        let bound = std::cell::Cell::new(before);
+        let mut restore = DriverRestore::default();
+        restore
+            .detach(
+                function,
+                id,
+                |n| {
+                    if bound.get().contains(&n) {
+                        Driver::Audio
+                    } else {
+                        Driver::Unbound
+                    }
+                },
+                |_| {
+                    bound.set(after);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        restore
+    }
+
     #[test]
     fn uac1_uses_the_control_header_and_ignores_feedback() {
         let descriptors = bytes(&[
@@ -769,7 +1046,7 @@ mod tests {
         };
         assert_eq!(stream.control.interface, 3);
         assert_eq!(stream.control.version, Version::One);
-        assert_eq!(audio_interfaces(&descriptors, 2), [(3, true), (5, false)]);
+        assert_eq!(detach(stream, 3, &[3, 5], &[5]).release, [5].into());
         assert_eq!(
             stream
                 .control
@@ -835,6 +1112,12 @@ mod tests {
         let [function] = functions.as_slice() else {
             panic!("expected one audio function")
         };
+        let restore = detach(function, 0, &[0, 1, 2, 3, 4], &[2, 4]);
+        assert_eq!(restore.release, [2, 4].into());
+        assert_eq!(
+            restore.reconnect,
+            [(false, 0), (true, 1), (true, 2), (true, 3), (true, 4)].into()
+        );
         let mut formats: Vec<_> = function.formats.iter().collect();
         formats.sort_by_key(|format| {
             format.preference(format.rate(&format.rates, false, (1, 1)).unwrap())
@@ -849,14 +1132,14 @@ mod tests {
         assert_eq!(parse(&descriptors, 1, true)[0].formats.len(), 1);
     }
 
-    #[test]
-    fn uac2_binds_the_stream_to_its_function_and_clock() {
-        let iad = [8, 11, 4, 5, 1, 0, 0x20, 0];
+    fn uac2_descriptors(iads: &[&[u8]]) -> Vec<u8> {
         let mut descriptors = bytes(&[
-            &[9, 2, 0, 0, 3, 1, 0, 128, 50],
+            &[9, 2, 0, 0, 10, 1, 0, 128, 50],
             &[9, 4, 2, 0, 0, 1, 1, 0x20, 0],
             &[12, 0x24, 3, 3, 1, 1, 0, 1, 12, 0, 0, 0],
-            &iad,
+        ]);
+        descriptors.extend(bytes(iads));
+        descriptors.extend(bytes(&[
             &[9, 4, 4, 0, 0, 1, 1, 0x20, 0],
             &[8, 0x24, 0x0a, 10, 3, 3, 0, 0],
             &[8, 0x24, 0x0b, 11, 1, 10, 1, 0],
@@ -871,23 +1154,226 @@ mod tests {
             &[9, 4, 5, 2, 0, 1, 2, 0x20, 0],
             &[9, 4, 6, 0, 0, 1, 2, 0x20, 0],
             &[9, 4, 7, 0, 0, 1, 3, 0, 0],
-            &[9, 4, 8, 0, 0, 14, 2, 0, 0],
+            &[9, 4, 8, 0, 0, 1, 3, 0, 0],
+            &[9, 4, 9, 0, 0, 1, 1, 0, 0],
+            &[9, 0x24, 1, 0, 1, 0, 0, 1, 10],
+            &[9, 4, 10, 0, 0, 1, 3, 0, 0],
             &[9, 2, 0, 0, 1, 2, 0, 128, 50],
             &[9, 4, 9, 0, 0, 1, 1, 0x20, 0],
-        ]);
-        for with_iad in [true, false] {
-            if !with_iad {
-                descriptors.drain(30..30 + iad.len());
+        ]));
+        descriptors
+    }
+
+    // Keep just the UAC2 control, its two PCM interfaces, and trailing MIDI.
+    fn pcm_and_midi(iads: &[&[u8]]) -> Vec<u8> {
+        let full = uac2_descriptors(&[]);
+        let mut descriptors = vec![9, 2, 0, 0, 4, 1, 0, 128, 50];
+        for iad in iads {
+            descriptors.extend_from_slice(iad);
+        }
+        for d in configuration(&full, 1)
+            .skip_while(|d| !(d[1] == 4 && d[2] == 4))
+            .take_while(|d| !(d[1] == 4 && d[2] == 8))
+        {
+            descriptors.extend_from_slice(d);
+        }
+        descriptors
+    }
+
+    #[test]
+    fn trailing_bound_midi_prevents_detach_even_inside_a_plausible_iad() {
+        let iad: &[u8] = &[8, 11, 4, 4, 1, 0, 0x20, 0];
+        let overlap: &[u8] = &[8, 11, 7, 1, 1, 0, 0x20, 0];
+        for iads in [&[iad][..], &[][..], &[iad, overlap][..]] {
+            let function = parse(&pcm_and_midi(iads), 1, true).pop().unwrap();
+            for id in [4, 5] {
+                let mut restore = DriverRestore::default();
+                let error = restore
+                    .detach(
+                        &function,
+                        id,
+                        |n| match n {
+                            4 | 5 | 7 => Driver::Audio,
+                            _ => Driver::Unbound,
+                        },
+                        |_| panic!("detached a shared card"),
+                    )
+                    .unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::Unsupported);
+                assert!(restore.reconnect.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn restores_pcm_and_leaves_independently_claimed_midi_alone() {
+        let iad: &[u8] = &[8, 11, 4, 4, 1, 0, 0x20, 0];
+        for iads in [&[iad][..], &[][..]] {
+            let function = parse(&pcm_and_midi(iads), 1, true).pop().unwrap();
+            let mut restore = DriverRestore::default();
+            let control_bound = std::cell::Cell::new(true);
+            let driver = |n| match n {
+                4 if control_bound.get() => Driver::Audio,
+                5 => Driver::Audio,
+                7 => Driver::Other,
+                _ => Driver::Unbound,
+            };
+            restore
+                .detach(&function, 4, driver, |id| {
+                    assert_eq!(id, 4);
+                    control_bound.set(false);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(restore.reconnect, [(false, 4), (true, 5)].into());
+            let released = std::cell::Cell::new(None);
+            restore.release_siblings(driver, |id| {
+                assert_eq!(released.replace(Some(id)), None);
+                Ok(())
+            });
+            assert_eq!(released.get(), Some(5));
+        }
+    }
+
+    #[test]
+    fn restores_a_partial_detach_without_disconnecting_a_new_binding() {
+        let iad: &[u8] = &[8, 11, 4, 4, 1, 0, 0x20, 0];
+        let function = parse(&pcm_and_midi(&[iad]), 1, true).pop().unwrap();
+        let mut restore = DriverRestore::default();
+        let detached = std::cell::Cell::new(false);
+        let driver = |n| match n {
+            4 if !detached.get() => Driver::Audio,
+            5 => Driver::Audio,
+            7 if detached.get() => Driver::Audio,
+            _ => Driver::Unbound,
+        };
+        assert!(
+            restore
+                .detach(&function, 4, driver, |_| {
+                    detached.set(true);
+                    Err(io::Error::other("claim failed after disconnect"))
+                })
+                .is_err()
+        );
+        assert_eq!(restore.reconnect, [(false, 4), (true, 5)].into());
+        restore.release_siblings(driver, |_| panic!("detached with MIDI now bound"));
+    }
+
+    fn two_functions() -> Vec<Function> {
+        let iad: &[u8] = &[8, 11, 4, 4, 1, 0, 0x20, 0];
+        let mut descriptors = pcm_and_midi(&[iad]);
+        descriptors[4] = 8;
+        let second = descriptors.clone();
+        for descriptor in configuration(&second, 1) {
+            let mut d = descriptor.to_vec();
+            match d[1] {
+                4 | 11 => d[2] += 4,
+                // The second function provides the preferred 16-bit format.
+                0x24 if d.len() == 6 && d[2] == 2 => d[4..].copy_from_slice(&[2, 16]),
+                _ => {}
+            }
+            descriptors.extend(d);
+        }
+        parse(&descriptors, 1, true)
+    }
+
+    #[test]
+    fn skips_every_control_on_a_shared_alsa_card() {
+        let mut attempts = Vec::new();
+        let error = try_functions(
+            two_functions(),
+            true,
+            &mut None,
+            |function| {
+                let id = function.control.interface;
+                attempts.push(id);
+                DriverRestore::default().detach(
+                    function,
+                    id,
+                    |n| match n {
+                        4 | 5 | 8 | 9 => Driver::Audio,
+                        _ => Driver::Unbound,
+                    },
+                    |_| panic!("detached a shared control"),
+                )
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert_eq!(attempts, [8, 4]);
+    }
+
+    #[test]
+    fn probes_one_function_at_a_time_and_keeps_only_the_winner() {
+        struct Claim<'a>(&'a std::cell::Cell<Option<u8>>);
+        impl Drop for Claim<'_> {
+            fn drop(&mut self) {
+                self.0.set(None);
+            }
+        }
+        for fallback in [false, true] {
+            let live = std::cell::Cell::new(None);
+            let mut held = None;
+            let mut probes = Vec::new();
+            let selected = try_functions(
+                two_functions(),
+                true,
+                &mut held,
+                |function| {
+                    assert_eq!(live.replace(Some(function.control.interface)), None);
+                    Ok(Claim(&live))
+                },
+                |_, function| {
+                    let control = function.control.interface;
+                    assert_eq!(live.get(), Some(control));
+                    probes.push(control);
+                    if fallback && control == 8 {
+                        Err(io::Error::other("clock unavailable"))
+                    } else {
+                        Ok(control)
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(probes, if fallback { &[8, 4][..] } else { &[8][..] });
+            assert_eq!(live.get(), Some(selected));
+            drop(held);
+            assert_eq!(live.get(), None);
+        }
+    }
+
+    #[test]
+    fn refuses_detach_when_a_binding_is_unknown_or_uses_an_audio_quirk() {
+        let function = two_functions().pop().unwrap();
+        for unknown in [false, true] {
+            let error = DriverRestore::default()
+                .detach(
+                    &function,
+                    8,
+                    |n| match n {
+                        8 => Driver::Audio,
+                        15 if unknown => Driver::Unknown,
+                        15 => Driver::Audio,
+                        _ => Driver::Unbound,
+                    },
+                    |_| panic!("detached with an unidentified binding"),
+                )
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+        }
+    }
+
+    #[test]
+    fn uac2_binds_the_stream_to_its_function_and_clock() {
+        let iad: &[u8] = &[8, 11, 4, 4, 1, 0, 0x20, 0];
+        for iads in [&[iad][..], &[][..]] {
+            let descriptors = uac2_descriptors(iads);
             let streams = parse(&descriptors, 1, true);
             let [stream] = streams.as_slice() else {
                 panic!("expected one audio function")
             };
             assert_eq!(stream.control.interface, 4);
-            assert_eq!(
-                audio_interfaces(&descriptors, 1),
-                [(2, true), (4, true), (5, false), (6, false), (7, false)]
-            );
             assert_eq!(stream.control.version, Version::Two);
             assert_eq!(stream.control.terminal_clock(3), Some(12));
             assert_eq!(stream.control.clock(12), Some(Clock::Multiplier(11)));

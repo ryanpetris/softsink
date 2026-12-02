@@ -276,18 +276,9 @@ fn format_error(error: io::Error) -> io::Error {
     }
 }
 
-fn remember_error(previous: &mut Option<io::Error>, error: io::Error) {
-    if previous
-        .as_ref()
-        .is_none_or(|previous| previous.kind() == io::ErrorKind::Unsupported)
-        || error.kind() != io::ErrorKind::Unsupported
-    {
-        *previous = Some(error);
-    }
-}
-
 pub struct Device {
-    interfaces: Arc<usbfs::Interfaces>,
+    file: File,
+    held: Option<(u8, Arc<usbfs::Interfaces>)>,
     descriptors: Vec<u8>,
     config: u8,
 }
@@ -295,112 +286,105 @@ pub struct Device {
 impl Device {
     fn open(source: &Source) -> io::Result<Self> {
         let (file, descriptors, config) = open_usb(source, jni::jni_str!("openAudio"))?;
-        let audio = uac::audio_interfaces(&descriptors, config);
         Ok(Self {
-            interfaces: Arc::new(usbfs::Interfaces::audio(file, audio)),
+            file,
+            held: None,
             descriptors,
             config,
         })
     }
 
-    fn input(&self) -> io::Result<(Input, Option<InputLevel>)> {
-        let interfaces = &self.interfaces;
-        let microframes = usbfs::microframes(&interfaces.file)?;
-        let mut functions = uac::parse(&self.descriptors, self.config, microframes);
-        if functions.is_empty() {
-            return Err(unsupported("No USB PCM capture interface"));
-        }
-        let mut clocks = HashMap::new();
-        let mut candidates = Vec::new();
-        let mut failure = None;
-        for (group, function) in functions.iter().enumerate() {
-            let ac = &function.control;
-            let control_file = if ac.version == Version::Two {
-                match interfaces.claim_interface(ac.interface) {
-                    Ok(()) => Some(&interfaces.file),
-                    Err(error) => {
-                        remember_error(&mut failure, error);
-                        continue;
-                    }
-                }
-            } else {
-                None
-            };
-            for (index, format) in function.formats.iter().enumerate() {
-                let rate = if let Some(file) = control_file {
-                    let clock = clocks.entry((group, format.terminal)).or_insert_with(|| {
-                        match ClockRates::read(file, ac, format.terminal) {
-                            Ok(clock) => Some(clock),
-                            Err(error) => {
-                                remember_error(&mut failure, format_error(error));
-                                None
-                            }
-                        }
-                    });
-                    match clock.as_ref() {
-                        Some(clock) if !clock.writable => {
-                            let rate = clock.ranges[0].min;
-                            match format.capture_rate(rate, microframes, clock.ratio, true) {
-                                Ok(capture) => Some(uac::Rate {
-                                    capture,
-                                    clock: rate,
-                                }),
-                                Err(error) => {
-                                    remember_error(&mut failure, error);
-                                    None
-                                }
-                            }
-                        }
-                        Some(clock) => format.rate(&clock.ranges, microframes, clock.ratio),
-                        None => None,
-                    }
-                } else {
-                    format.rate(&format.rates, microframes, (1, 1))
-                };
-                if let Some(rate) = rate {
-                    candidates.push((group, index, rate));
-                }
-            }
-        }
-        candidates
-            .sort_by_key(|&(group, index, rate)| functions[group].formats[index].preference(rate));
-        for (group, index, selected) in candidates {
-            let function = &mut functions[group];
-            let format = &function.formats[index];
-            let endpoint = format.endpoint;
-            let control = function.control.interface;
-            if let Err(error) = interfaces
-                .claim_interface(control)
-                .and_then(|()| interfaces.claim_interface(endpoint.interface))
-            {
-                remember_error(&mut failure, error);
-                continue;
-            }
-            let clock = clocks
-                .get(&(group, format.terminal))
-                .and_then(Option::as_ref);
-            match configure(&interfaces.file, format, selected, clock, microframes) {
-                Ok(rate) => {
-                    let mut function = functions.swap_remove(group);
-                    let format = function.formats.swap_remove(index);
-                    let level = InputLevel::open(interfaces, function.control, format.terminal);
-                    let input = Input {
-                        interfaces: Some(Arc::clone(interfaces)),
-                        size: format.queue_size(microframes),
-                        format,
-                        rate,
-                        read_only_clock: clock.is_some_and(|clock| !clock.writable),
-                    };
-                    return Ok((input, level));
-                }
-                Err(error) => {
-                    let _ = usbfs::alternate(&interfaces.file, endpoint.interface, 0);
-                    remember_error(&mut failure, format_error(error));
-                }
-            }
-        }
-        Err(failure.unwrap_or_else(|| unsupported("No supported USB PCM capture format")))
+    fn input(&mut self) -> io::Result<(Input, Option<InputLevel>)> {
+        let microframes = usbfs::microframes(&self.file)?;
+        let functions = uac::parse(&self.descriptors, self.config, microframes);
+        uac::try_functions(
+            functions,
+            microframes,
+            &mut self.held,
+            |function| {
+                let interfaces = usbfs::Interfaces::audio(self.file.try_clone()?);
+                interfaces.claim_interface(function.control.interface, Some(function))?;
+                Ok(Arc::new(interfaces))
+            },
+            |interfaces, function| probe_function(interfaces, function, microframes),
+        )
     }
+}
+
+fn probe_function(
+    interfaces: &Arc<usbfs::Interfaces>,
+    mut function: uac::Function,
+    microframes: bool,
+) -> io::Result<(Input, Option<InputLevel>)> {
+    let mut clocks = HashMap::new();
+    let mut candidates = Vec::new();
+    let mut failure = None;
+    let ac = &function.control;
+    let file = &interfaces.file;
+    for (index, format) in function.formats.iter().enumerate() {
+        let rate = if ac.version == Version::Two {
+            let clock = clocks.entry(format.terminal).or_insert_with(|| {
+                match ClockRates::read(file, ac, format.terminal) {
+                    Ok(clock) => Some(clock),
+                    Err(error) => {
+                        uac::remember_error(&mut failure, format_error(error));
+                        None
+                    }
+                }
+            });
+            match clock.as_ref() {
+                Some(clock) if !clock.writable => {
+                    let rate = clock.ranges[0].min;
+                    match format.capture_rate(rate, microframes, clock.ratio, true) {
+                        Ok(capture) => Some(uac::Rate {
+                            capture,
+                            clock: rate,
+                        }),
+                        Err(error) => {
+                            uac::remember_error(&mut failure, error);
+                            None
+                        }
+                    }
+                }
+                Some(clock) => format.rate(&clock.ranges, microframes, clock.ratio),
+                None => None,
+            }
+        } else {
+            format.rate(&format.rates, microframes, (1, 1))
+        };
+        if let Some(rate) = rate {
+            candidates.push((index, rate));
+        }
+    }
+    candidates.sort_by_key(|&(index, rate)| function.formats[index].preference(rate));
+    for (index, selected) in candidates {
+        let format = &function.formats[index];
+        let endpoint = format.endpoint;
+        if let Err(error) = interfaces.claim_stream(endpoint.interface, &function) {
+            uac::remember_error(&mut failure, error);
+            continue;
+        }
+        let clock = clocks.get(&format.terminal).and_then(Option::as_ref);
+        match configure(file, format, selected, clock, microframes) {
+            Ok(rate) => {
+                let format = function.formats.swap_remove(index);
+                let level = InputLevel::open(interfaces, function.control, format.terminal);
+                let input = Input {
+                    interfaces: Some(Arc::clone(interfaces)),
+                    size: format.queue_size(microframes),
+                    format,
+                    rate,
+                    read_only_clock: clock.is_some_and(|clock| !clock.writable),
+                };
+                return Ok((input, level));
+            }
+            Err(error) => {
+                let _ = usbfs::alternate(&interfaces.file, endpoint.interface, 0);
+                uac::remember_error(&mut failure, format_error(error));
+            }
+        }
+    }
+    Err(failure.unwrap_or_else(|| unsupported("No supported USB PCM capture format")))
 }
 
 pub struct Input {

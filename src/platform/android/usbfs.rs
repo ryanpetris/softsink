@@ -1,3 +1,4 @@
+use crate::uac::{Driver, DriverRestore};
 use crate::uvc::{Endpoint, MAX_ISO_PACKETS, QueueSize};
 use std::ffi::c_void;
 use std::fs::File;
@@ -126,31 +127,64 @@ fn interface_ioctl(file: &File, request: i32, id: u8) -> io::Result<()> {
     Ok(())
 }
 
-fn has_audio_driver(file: &File, interface: u8) -> bool {
+fn claim_audio_driver(file: &File, id: u8) -> io::Result<()> {
     #[repr(C)]
-    struct Driver {
+    struct DisconnectClaim {
+        interface: u32,
+        flags: u32,
+        driver: [u8; 256],
+    }
+    let mut request = DisconnectClaim {
+        interface: id.into(),
+        flags: 1, // USBDEVFS_DISCONNECT_CLAIM_IF_DRIVER
+        driver: [0; 256],
+    };
+    let name = b"snd-usb-audio";
+    request.driver[..name.len()].copy_from_slice(name);
+    result(unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            libc::_IOR::<DisconnectClaim>(USB, 27),
+            &request,
+        )
+    })?;
+    Ok(())
+}
+
+fn interface_driver(file: &File, interface: u8) -> Driver {
+    #[repr(C)]
+    struct GetDriver {
         interface: u32,
         name: [u8; 256],
     }
-    let mut driver = Driver {
+    let mut driver = GetDriver {
         interface: interface.into(),
         name: [0; 256],
     };
-    result(unsafe { libc::ioctl(file.as_raw_fd(), libc::_IOW::<Driver>(USB, 8), &mut driver) })
-        .is_ok()
-        && driver.name.starts_with(b"snd-usb-audio\0")
+    match result(unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            libc::_IOW::<GetDriver>(USB, 8),
+            &mut driver,
+        )
+    }) {
+        Ok(_) if driver.name.starts_with(b"snd-usb-audio\0") => Driver::Audio,
+        Err(e) if e.raw_os_error() == Some(libc::ENODATA) => Driver::Unbound,
+        Ok(_) => Driver::Other,
+        Err(_) => Driver::Unknown,
+    }
 }
 
 #[derive(Default)]
 struct Claims {
     claimed: Vec<u8>,
-    detached: Vec<u8>,
+    restore: DriverRestore,
 }
 
 pub struct Interfaces {
     pub file: File,
     claims: Mutex<Claims>,
-    audio: Option<Vec<(u8, bool)>>,
+    audio: bool,
 }
 
 impl Interfaces {
@@ -158,7 +192,7 @@ impl Interfaces {
         Self {
             file,
             claims: Mutex::default(),
-            audio: None,
+            audio: false,
         }
     }
 
@@ -169,18 +203,40 @@ impl Interfaces {
             .into_iter()
             .chain([stream])
         {
-            interfaces.claim_interface(id)?;
+            interfaces.claim_interface(id, None)?;
         }
         Ok(interfaces)
     }
 
-    pub fn audio(file: File, audio: Vec<(u8, bool)>) -> Self {
+    pub fn audio(file: File) -> Self {
         let mut interfaces = Self::new(file);
-        interfaces.audio = Some(audio);
+        interfaces.audio = true;
         interfaces
     }
 
-    pub fn claim_interface(&self, id: u8) -> io::Result<()> {
+    pub fn claim_stream(&self, stream: u8, function: &crate::uac::Function) -> io::Result<()> {
+        let mut claims = self.claims.lock().unwrap();
+        if let Some(index) = claims
+            .claimed
+            .iter()
+            .position(|&id| id != function.control.interface && id != stream)
+        {
+            interface_ioctl(
+                &self.file,
+                libc::_IOR::<u32>(USB, 16),
+                claims.claimed[index],
+            )?;
+            claims.claimed.remove(index);
+        }
+        drop(claims);
+        self.claim_interface(stream, Some(function))
+    }
+
+    pub fn claim_interface(
+        &self,
+        id: u8,
+        function: Option<&crate::uac::Function>,
+    ) -> io::Result<()> {
         let mut claims = self.claims.lock().unwrap();
         if claims.claimed.contains(&id) {
             return Ok(());
@@ -190,15 +246,19 @@ impl Interfaces {
             if e.raw_os_error() != Some(libc::EBUSY) {
                 return Err(e);
             }
-            driver_ioctl(&self.file, id, libc::_IO(USB, 22))?;
-            if self.audio.is_some() && !claims.detached.contains(&id) {
-                claims.detached.push(id);
-            }
-            if let Err(e) = claim() {
-                if self.audio.is_none() {
+            if let Some(function) = function {
+                claims.restore.detach(
+                    function,
+                    id,
+                    |n| interface_driver(&self.file, n),
+                    |n| claim_audio_driver(&self.file, n),
+                )?;
+            } else {
+                driver_ioctl(&self.file, id, libc::_IO(USB, 22))?;
+                if let Err(e) = claim() {
                     let _ = driver_ioctl(&self.file, id, libc::_IO(USB, 23));
+                    return Err(e);
                 }
-                return Err(e);
             }
         }
         claims.claimed.push(id);
@@ -211,31 +271,20 @@ impl Drop for Interfaces {
         let claims = self.claims.get_mut().unwrap();
         for &id in claims.claimed.iter().rev() {
             let released = interface_ioctl(&self.file, libc::_IOR::<u32>(USB, 16), id);
-            if self.audio.is_none() && released.is_ok() {
+            if !self.audio && released.is_ok() {
                 let _ = driver_ioctl(&self.file, id, libc::_IO(USB, 23));
             }
         }
-        if let Some(audio) = &self.audio
-            && (!claims.claimed.is_empty() || !claims.detached.is_empty())
-        {
-            // An interface bound to the old card blocks reprobe of the whole card.
-            let bound: Vec<_> = audio
-                .iter()
-                .map(|&(id, _)| id)
-                .filter(|&id| has_audio_driver(&self.file, id))
-                .collect();
-            for &id in &bound {
-                let _ = driver_ioctl(&self.file, id, libc::_IO(USB, 22));
-            }
-            for &(id, control) in audio {
-                if control {
-                    let _ = driver_ioctl(&self.file, id, libc::_IO(USB, 23));
-                }
-            }
-            for &id in claims.detached.iter().chain(&bound) {
-                if !audio.contains(&(id, true)) {
-                    let _ = driver_ioctl(&self.file, id, libc::_IO(USB, 23));
-                }
+        claims.restore.release_siblings(
+            |n| interface_driver(&self.file, n),
+            |n| {
+                claim_audio_driver(&self.file, n)?;
+                interface_ioctl(&self.file, libc::_IOR::<u32>(USB, 16), n)
+            },
+        );
+        for &(_, id) in &claims.restore.reconnect {
+            if interface_driver(&self.file, id) == Driver::Unbound {
+                let _ = driver_ioctl(&self.file, id, libc::_IO(USB, 23));
             }
         }
     }
@@ -452,7 +501,7 @@ impl Queue {
         let file = &self.interfaces.file;
         if !self.ep.bulk {
             // Audio reuses this file across retries, even if the alternate reset fails.
-            let cancelled = if self.interfaces.audio.is_some() {
+            let cancelled = if self.interfaces.audio {
                 self.discard()
             } else {
                 Ok(())
