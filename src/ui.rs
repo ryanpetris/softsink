@@ -936,12 +936,11 @@ impl Ui {
                 // The options menu stays open so several options can change in one visit.
                 let config =
                     MenuConfig::find(ui).close_behavior(PopupCloseBehavior::CloseOnClickOutside);
-                MenuButton::from_button(glyph_button(icon::GEAR_SIX, false))
-                    .config(config)
-                    .ui(ui, |ui| {
-                        ui.set_min_width(MENU_WIDTH);
-                        self.options(ui, audio);
-                    });
+                let button = MenuButton::from_button(glyph_button(icon::GEAR_SIX, false));
+                menu_button(ui, button.config(config), |ui| {
+                    ui.set_min_width(MENU_WIDTH);
+                    self.options(ui, audio);
+                });
                 let readings = audio.readings();
                 if readings.available || readings.unavailable {
                     ui.add_space(8.0);
@@ -1336,9 +1335,24 @@ impl Ui {
             let selected = current.is_some_and(|mode| [mode.width, mode.height] == size);
             let button = Button::selectable(selected, format!("{}x{}", size[0], size[1]))
                 .right_text(SubMenuButton::arrow_atom(None));
+            // egui opens a submenu whenever the pointer is over its row, even
+            // where the menu has scrolled the row out of view, so a hidden row
+            // opens nothing.
+            let row = Rect::from_min_size(
+                ui.cursor().min,
+                vec2(ui.available_width(), ui.spacing().interact_size.y),
+            );
+            if !ui.is_rect_visible(row) {
+                ui.add(button);
+                continue;
+            }
             SubMenuButton::from_button(button).ui(ui, |ui| {
-                ui.push_id(egui::IdSalt::new(&self.status.device), |ui| {
-                    self.mode_grid(ui, size, current);
+                // Give a low submenu room for its headings and two rows.
+                let top = row
+                    .top()
+                    .min(ui.ctx().content_rect().bottom() - 4.0 * ROW_HEIGHT);
+                ui.push_id(egui::IdSalt::new((&self.status.device, size)), |ui| {
+                    scroll_menu(ui, top, |ui| self.mode_grid(ui, size, current));
                 });
             });
         }
@@ -1630,10 +1644,42 @@ fn icon_button(ui: &mut egui::Ui, glyph: &str, selected: bool) -> egui::Response
 /// Shows an icon button that opens a menu of `contents` and returns whether
 /// the menu is open.
 fn icon_menu(ui: &mut egui::Ui, glyph: &str, contents: impl FnOnce(&mut egui::Ui)) -> bool {
-    MenuButton::from_button(glyph_button(glyph, false))
-        .ui(ui, contents)
+    menu_button(
+        ui,
+        MenuButton::from_button(glyph_button(glyph, false)),
+        contents,
+    )
+}
+
+/// Shows `button` with its menu of `contents` hanging below it and returns
+/// whether the menu is open.
+fn menu_button(
+    ui: &mut egui::Ui,
+    button: MenuButton,
+    contents: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let id = ui.next_auto_id();
+    button
+        .ui(ui, |ui| {
+            let top = ui
+                .ctx()
+                .read_response(id)
+                .map_or(0.0, |button| button.rect.bottom());
+            scroll_menu(ui, top, contents);
+        })
         .1
         .is_some()
+}
+
+/// Shows `contents` in a menu whose frame starts at `top` and scrolls where it
+/// would pass the bottom of the window.
+fn scroll_menu(ui: &mut egui::Ui, top: f32, contents: impl FnOnce(&mut egui::Ui)) {
+    let frame = Frame::popup(ui.style()).total_margin().sum().y;
+    let bottom = ui.ctx().content_rect().bottom() - PANEL_MARGIN;
+    egui::ScrollArea::vertical()
+        .max_height((bottom - top - frame).max(ROW_HEIGHT))
+        .min_scrolled_height(0.0)
+        .show(ui, contents);
 }
 
 /// An icon button. Icon buttons take no keyboard focus, which belongs to the
