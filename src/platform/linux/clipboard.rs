@@ -38,7 +38,7 @@ const MAX_PASTES: usize = 32;
 
 pub struct Clipboard {
     state: State,
-    frames: mpsc::Sender<(ObjectId, Snapshot)>,
+    frames: mpsc::Sender<(SelectionId, Snapshot)>,
     shortcut: Option<Serial>,
     keyboard: Option<Serial>,
     pointer: Option<Serial>,
@@ -51,7 +51,6 @@ struct State {
     manager: Option<WlDataDeviceManager>,
     seats: HashMap<u32, Seat>,
     inputs: VecDeque<(Input, Serial)>,
-    sources: HashMap<ObjectId, Selection>,
     waiting: Vec<(ObjectId, PastePipe)>,
     pastes: channel::Sender<(PastePipe, Arc<Vec<u8>>)>,
     open_pastes: Arc<AtomicUsize>,
@@ -75,6 +74,18 @@ struct Serial {
 struct Selection {
     source: WlDataSource,
     png: Option<Arc<Vec<u8>>>,
+}
+
+impl Drop for Selection {
+    fn drop(&mut self) {
+        self.source.destroy();
+    }
+}
+
+#[derive(Clone)]
+struct SelectionId {
+    seat: u32,
+    source: ObjectId,
 }
 
 #[derive(Debug)]
@@ -114,13 +125,14 @@ impl Drop for PasteSlot {
 }
 
 pub struct Encoded {
-    source: ObjectId,
+    selection: SelectionId,
     png: Result<Vec<u8>, String>,
 }
 
 struct Seat {
     proxy: wl_seat::WlSeat,
     device: Option<WlDataDevice>,
+    selection: Option<Selection>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     touch: Option<wl_touch::WlTouch>,
@@ -139,7 +151,7 @@ impl Clipboard {
         let conn = Connection::from_backend(backend);
         let queue = conn.new_event_queue();
         conn.display().get_registry(&queue.handle(), ());
-        let (frames, snapshots) = mpsc::channel::<(ObjectId, Snapshot)>();
+        let (frames, snapshots) = mpsc::channel::<(SelectionId, Snapshot)>();
         let (pastes, requests) = channel::channel();
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopping);
@@ -152,13 +164,13 @@ impl Clipboard {
                             eprintln!("Clipboard writer stopped: {error}");
                         }
                     });
-                    for (source, snapshot) in snapshots {
+                    for (selection, snapshot) in snapshots {
                         if stop.load(Ordering::Relaxed) {
                             break;
                         }
                         let png = snapshot.encode_png(&stop).map_err(|e| e.to_string());
                         if proxy
-                            .send_event(Event::Encoded(Encoded { source, png }))
+                            .send_event(Event::Encoded(Encoded { selection, png }))
                             .is_err()
                         {
                             break;
@@ -166,19 +178,8 @@ impl Clipboard {
                     }
                 });
             })?;
-        let state = State {
-            manager: None,
-            seats: HashMap::new(),
-            inputs: VecDeque::new(),
-            sources: HashMap::new(),
-            waiting: Vec::new(),
-            pastes,
-            open_pastes: Arc::default(),
-            stopping,
-            copied: false,
-        };
         let clipboard = Self {
-            state,
+            state: State::new(pastes, stopping),
             frames,
             shortcut: None,
             keyboard: None,
@@ -242,57 +243,21 @@ impl Clipboard {
     }
 
     fn claim(&mut self, snapshot: Snapshot, serial: Option<Serial>) -> Result<(), Box<dyn Error>> {
-        let Serial { seat, serial } = serial.ok_or("no Wayland input serial is available")?;
-        let state = &mut self.state;
-        let seat = state.seats.get(&seat).ok_or("input seat is gone")?;
-        let manager = state
-            .manager
-            .as_ref()
-            .ok_or("no Wayland data device manager")?;
-        let device = seat.device.as_ref().ok_or("no Wayland data device")?;
-        let source = manager.create_data_source(&self.queue.handle(), ());
-        source.offer(PNG.into());
-        device.set_selection(Some(&source), serial);
+        let serial = serial.ok_or("no Wayland input serial is available")?;
+        // Accept queued pastes before retiring their source.
+        self.queue.dispatch_pending(&mut self.state)?;
+        let selection = self.state.claim(serial, &self.queue.handle())?;
         let _ = self.conn.flush();
-        let id = source.id();
-        if self.frames.send((id.clone(), snapshot)).is_err() {
-            source.destroy();
+        if self.frames.send((selection.clone(), snapshot)).is_err() {
+            self.state.discard(&selection);
             return Err("clipboard encoder is unavailable".into());
         }
-        state.sources.insert(id, Selection { source, png: None });
         Ok(())
     }
 
     pub fn publish(&mut self, encoded: Encoded) -> Result<(), Box<dyn Error>> {
-        let state = &mut self.state;
-        let waiting: Vec<_> = state
-            .waiting
-            .extract_if(.., |(id, _)| *id == encoded.source)
-            .collect();
-        let png = match encoded.png {
-            Ok(png) => Arc::new(png),
-            Err(error) => {
-                if let Some(selection) = state.sources.remove(&encoded.source) {
-                    selection.source.destroy();
-                }
-                return Err(error.into());
-            }
-        };
-        // A client can request a paste and then replace the selection while
-        // encoding is in progress. Its open pipe still belongs to this frame.
-        for (_, pipe) in waiting {
-            state
-                .pastes
-                .send((pipe, Arc::clone(&png)))
-                .map_err(|_| "clipboard writer is unavailable")?;
-        }
-        if let Some(selection) = state.sources.get_mut(&encoded.source) {
-            selection.png = Some(png);
-            self.conn
-                .display()
-                .sync(&self.queue.handle(), encoded.source);
-        }
-        Ok(())
+        self.state
+            .publish(encoded, &self.conn, &self.queue.handle())
     }
 
     pub fn dispatch(&mut self) -> bool {
@@ -306,9 +271,6 @@ impl Clipboard {
 impl Drop for Clipboard {
     fn drop(&mut self) {
         self.state.stopping.store(true, Ordering::Relaxed);
-        for selection in self.state.sources.values() {
-            selection.source.destroy();
-        }
         self.state.seats.clear();
         let _ = self.conn.flush();
     }
@@ -353,6 +315,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                     Seat {
                         proxy,
                         device,
+                        selection: None,
                         keyboard: None,
                         pointer: None,
                         touch: None,
@@ -387,6 +350,7 @@ fn release_input<P: Proxy>(device: Option<P>, release: fn(&P)) {
 
 impl Drop for Seat {
     fn drop(&mut self) {
+        self.selection = None;
         release_input(self.keyboard.take(), wl_keyboard::WlKeyboard::release);
         release_input(self.pointer.take(), wl_pointer::WlPointer::release);
         release_input(self.touch.take(), wl_touch::WlTouch::release);
@@ -439,6 +403,90 @@ impl Dispatch<wl_seat::WlSeat, u32> for State {
 }
 
 impl State {
+    fn new(pastes: channel::Sender<(PastePipe, Arc<Vec<u8>>)>, stopping: Arc<AtomicBool>) -> Self {
+        Self {
+            manager: None,
+            seats: HashMap::new(),
+            inputs: VecDeque::new(),
+            waiting: Vec::new(),
+            pastes,
+            open_pastes: Arc::default(),
+            stopping,
+            copied: false,
+        }
+    }
+
+    fn claim(
+        &mut self,
+        Serial { seat: name, serial }: Serial,
+        qh: &QueueHandle<Self>,
+    ) -> Result<SelectionId, &'static str> {
+        let seat = self.seats.get_mut(&name).ok_or("input seat is gone")?;
+        let manager = self
+            .manager
+            .as_ref()
+            .ok_or("no Wayland data device manager")?;
+        let device = seat.device.as_ref().ok_or("no Wayland data device")?;
+        let source = manager.create_data_source(qh, name);
+        source.offer(PNG.into());
+        device.set_selection(Some(&source), serial);
+        let id = SelectionId {
+            seat: name,
+            source: source.id(),
+        };
+        // A compositor can ignore set_selection without cancelling either source.
+        seat.selection = Some(Selection { source, png: None });
+        Ok(id)
+    }
+
+    fn selection<'a>(
+        seats: &'a mut HashMap<u32, Seat>,
+        id: &SelectionId,
+    ) -> Option<&'a mut Selection> {
+        seats
+            .get_mut(&id.seat)?
+            .selection
+            .as_mut()
+            .filter(|selection| selection.source.id() == id.source)
+    }
+
+    fn discard(&mut self, id: &SelectionId) {
+        if let Some(seat) = self.seats.get_mut(&id.seat) {
+            seat.selection
+                .take_if(|selection| selection.source.id() == id.source);
+        }
+    }
+
+    fn publish(
+        &mut self,
+        Encoded { selection, png }: Encoded,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) -> Result<(), Box<dyn Error>> {
+        let waiting: Vec<_> = self
+            .waiting
+            .extract_if(.., |(id, _)| *id == selection.source)
+            .collect();
+        let png = match png {
+            Ok(png) => Arc::new(png),
+            Err(error) => {
+                self.discard(&selection);
+                return Err(error.into());
+            }
+        };
+        // A paste pipe opened before a replacement still belongs to its original frame.
+        for (_, pipe) in waiting {
+            self.pastes
+                .send((pipe, Arc::clone(&png)))
+                .map_err(|_| "clipboard writer is unavailable")?;
+        }
+        if let Some(current) = Self::selection(&mut self.seats, &selection) {
+            current.png = Some(png);
+            conn.display().sync(qh, selection);
+        }
+        Ok(())
+    }
+
     fn take_serial(&mut self, input: &Input) -> Option<Serial> {
         let index = self.inputs.iter().position(|(queued, _)| queued == input)?;
         self.inputs
@@ -513,46 +561,47 @@ impl Dispatch<WlDataDevice, ()> for State {
     }
 }
 
-impl Dispatch<WlDataSource, ()> for State {
+impl Dispatch<WlDataSource, u32> for State {
     fn event(
         state: &mut Self,
         source: &WlDataSource,
         event: wl_data_source::Event,
-        _: &(),
+        &seat: &u32,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let id = SelectionId {
+            seat,
+            source: source.id(),
+        };
         match event {
             wl_data_source::Event::Send { mime_type, fd } if mime_type == PNG => {
-                let id = source.id();
-                if let Some(selection) = state.sources.get(&id)
+                if let Some(selection) = Self::selection(&mut state.seats, &id)
                     && let Some(pipe) = PastePipe::new(fd, &state.open_pastes)
                 {
                     if let Some(png) = &selection.png {
                         let _ = state.pastes.send((pipe, Arc::clone(png)));
                     } else {
-                        state.waiting.push((id, pipe));
+                        state.waiting.push((id.source, pipe));
                     }
                 }
             }
-            wl_data_source::Event::Cancelled if state.sources.remove(&source.id()).is_some() => {
-                source.destroy();
-            }
+            wl_data_source::Event::Cancelled => state.discard(&id),
             _ => {}
         }
     }
 }
 
-impl Dispatch<wl_callback::WlCallback, ObjectId> for State {
+impl Dispatch<wl_callback::WlCallback, SelectionId> for State {
     fn event(
         state: &mut Self,
         _: &wl_callback::WlCallback,
         _: wl_callback::Event,
-        source: &ObjectId,
+        selection: &SelectionId,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if state.sources.contains_key(source) {
+        if Self::selection(&mut state.seats, selection).is_some() {
             state.copied = true;
         }
     }
@@ -615,6 +664,100 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn replacement_releases_previous_source_without_cancellation() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let queue = conn.new_event_queue();
+        let qh = queue.handle();
+        let (pastes, requests) = channel::channel();
+        let mut state = State::new(pastes, Arc::default());
+        let registry = conn.display().get_registry(&qh, ());
+        for (name, interface, version) in [
+            (1, "wl_data_device_manager", 3),
+            (2, "wl_seat", 7),
+            (3, "wl_seat", 7),
+        ] {
+            State::event(
+                &mut state,
+                &registry,
+                wl_registry::Event::Global {
+                    name,
+                    interface: interface.into(),
+                    version,
+                },
+                &(),
+                &conn,
+                &qh,
+            );
+        }
+        let claim = |state: &mut State, seat, serial| {
+            let id = state.claim(Serial { seat, serial }, &qh).unwrap();
+            let source = WlDataSource::from_id(&conn, id.source.clone()).unwrap();
+            (id, source)
+        };
+        let (first, first_source) = claim(&mut state, 2, 1);
+        let (_, other_seat_source) = claim(&mut state, 3, 2);
+        let (_reader, writer) = io::pipe().unwrap();
+        State::event(
+            &mut state,
+            &first_source,
+            wl_data_source::Event::Send {
+                mime_type: PNG.into(),
+                fd: writer.into(),
+            },
+            &2,
+            &conn,
+            &qh,
+        );
+
+        let (second, second_source) = claim(&mut state, 2, 3);
+        assert!(!first_source.is_alive());
+        State::event(
+            &mut state,
+            &first_source,
+            wl_data_source::Event::Cancelled,
+            &2,
+            &conn,
+            &qh,
+        );
+        for (id, png) in [(&first, vec![1]), (&second, vec![2])] {
+            state
+                .publish(
+                    Encoded {
+                        selection: id.clone(),
+                        png: Ok(png),
+                    },
+                    &conn,
+                    &qh,
+                )
+                .unwrap();
+        }
+        assert_eq!(requests.try_recv().unwrap().1.as_slice(), &[1]);
+        assert_eq!(
+            State::selection(&mut state.seats, &second)
+                .and_then(|selection| selection.png.as_deref())
+                .map(Vec::as_slice),
+            Some(&[2][..])
+        );
+
+        for (id, copied) in [(first, false), (second, true)] {
+            let callback = conn.display().sync(&qh, id.clone());
+            State::event(
+                &mut state,
+                &callback,
+                wl_callback::Event::Done { callback_data: 0 },
+                &id,
+                &conn,
+                &qh,
+            );
+            assert_eq!(state.copied, copied);
+        }
+        state.seats.remove(&2);
+        assert!(!second_source.is_alive());
+        assert!(other_seat_source.is_alive());
+    }
 
     #[test]
     fn waiting_queued_and_active_pastes_share_a_descriptor_limit() {

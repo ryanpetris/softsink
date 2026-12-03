@@ -35,7 +35,7 @@ Softsink always runs full screen with the system bars hidden. Tap the video to s
 
 ### Copying Frames
 
-The copy button puts the current video frame on the clipboard with its rotation and flips applied. The image keeps the capture resolution, with width and height swapped at 90 and 270 degrees. It excludes the interface, scaling, zoom, pan, and black bars. The button is disabled while there is no video, and shows a check for a second once the frame is encoded and the clipboard write (or selection on Linux) is confirmed. When the floating bottom bar is used, the check also brings the bar back. On Linux, Softsink claims the clipboard selection while it still has focus and serves the PNG once ready, so you can switch windows and paste even before encoding finishes, as long as Softsink stays running.
+The copy button puts the current video frame on the clipboard with its rotation and flips applied. The image keeps the capture resolution, with width and height swapped at 90 and 270 degrees. It excludes the interface, scaling, zoom, pan, and black bars. The button is disabled while there is no video. After the frame is encoded, it shows a check for a second once the clipboard write succeeds on Windows, macOS, and Android, or once the compositor has processed the clipboard request on Linux (actual ownership is not guaranteed). When the floating bottom bar is used, the check also brings the bar back. On Linux, Softsink requests the clipboard while it still has focus and serves the PNG once ready, so you can switch windows and paste even before encoding finishes, as long as Softsink stays running.
 
 ### Keyboard Shortcuts
 
