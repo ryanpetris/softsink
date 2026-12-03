@@ -8,6 +8,7 @@ license=(MIT)
 depends=('glibc>=2.43' libgcc vulkan-icd-loader vulkan-driver wayland libxkbcommon
          libpipewire alsa-lib hicolor-icon-theme)
 optdepends=('libx11: X11 display support'
+            'libxcb: X11 display support'
             'libxcursor: X11 display support'
             'libxi: X11 display support'
             'libxkbcommon-x11: X11 display support'
