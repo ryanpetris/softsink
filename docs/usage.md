@@ -1,135 +1,215 @@
 # Using Softsink
 
-Softsink displays live video and plays audio from UVC capture cards on Linux, Windows, macOS, and Android.
+Softsink turns your computer, phone, or tablet into a low-latency monitor for USB (UVC) capture cards on Linux, Windows, macOS, and Android.
+
+## Contents
+
+- [Capture Sources and Modes](#capture-sources-and-modes)
+- [Layouts and Window Controls](#layouts-and-window-controls)
+- [Scaling, Zoom, and Pan](#scaling-zoom-and-pan)
+- [Rotation and Flipping](#rotation-and-flipping)
+- [Copying a Frame](#copying-a-frame)
+- [Audio Passthrough](#audio-passthrough)
+- [Keeping the Screen Awake](#keeping-the-screen-awake)
+- [Performance Stats Overlay](#performance-stats-overlay)
+- [Keyboard Shortcuts](#keyboard-shortcuts)
+- [Configuration File](#configuration-file)
 
 ## Capture Sources and Modes
 
-On startup, Softsink scans for capture devices (`/dev/video*` `uvcvideo` devices on Linux, Media Foundation video capture devices on Windows, USB cameras via AVFoundation on macOS, and USB video-class devices directly on Android) and opens the last source you selected, or the first device it finds. If no source is available or none starts, the window shows **No Signal** (or **Camera Access Is Off** on macOS when camera access is denied) and rescans every second; on macOS, directions to **System Settings > Privacy & Security > Camera** are written to the log and covered in the [installation guide](installation.md#macos). Opening the header bar's **Source** menu or the immersive side panel also triggers a rescan.
+When you open Softsink, it automatically looks for connected USB capture cards and starts the last source you used (or the first card it finds).
 
-Softsink lists discrete-resolution **MJPEG**, **YUYV**, and **NV12** modes (on macOS, AVFoundation delivers modes as **YUYV** or **NV12**). For stepwise frame intervals, it uses the shortest interval.
+- **Switching sources**: Open the **Source** menu in the header bar (or the **Source** section in the side panel). Opening it also rescans immediately if you just plugged in a new card.
+- **Supported video formats**: Softsink supports **MJPEG**, **YUYV**, and **NV12** capture modes. (On macOS, available modes appear as **YUYV** or **NV12**.)
+- **Automatic mode selection**: When you connect a capture card for the first time, Softsink automatically chooses a high-quality widescreen mode:
+  1. First, it looks for **16:9** modes at **1920x1080 or higher**.
+  2. If none exist, it looks for **16:10** modes at **1920x1200 or higher**.
+  3. Otherwise, it considers all modes the card offers.
 
-- **Automatic mode selection**: When no mode is saved for the device, Softsink first considers 16:9 modes of at least 1920x1080; if there are none, it considers 16:10 modes of at least 1920x1200; otherwise it considers all modes. Within the chosen group, it picks the highest frame rate, breaks ties by largest resolution area, and prefers uncompressed **YUYV** or **NV12** over **MJPEG**. That way, a card whose fastest modes are small (for example, 1024x768) or 4:3 still opens at a widescreen resolution when one is available. If the preferred mode cannot start, Softsink tries the remaining advertised modes in preference order before moving on to another device.
-- **Manual mode selection**: Choosing a mode saves it per device and reuses it as long as the device still advertises it. If a saved mode fails to start while the device remains connected, Softsink drops the saved mode and falls back to automatic selection.
-- **Stream recovery**: If the active source is unplugged or its stream fails, Softsink rescans capture devices. If that source is still listed and had delivered frames, Softsink retries it first; otherwise it switches to another capture device. A source switch proceeds if stopping the previous stream fails. If no source starts, Softsink clears the picture, shows **No Signal** (or **Camera Access Is Off** on macOS if camera access is denied), and rescans every second. A source that starts without sending frames stays selected with a black picture. If an MJPEG stream fails to decode continuously for about a second, the window shows **Cannot Decode Video** over the last good picture and clears the message once video recovers.
+  Within that group, Softsink chooses the highest frame rate, breaks ties by highest resolution, and prefers uncompressed **YUYV** or **NV12** over **MJPEG**. If the chosen mode fails to start, Softsink automatically tries the next best mode.
+- **Choosing a mode manually**: Open **Mode** to pick a specific resolution, format, and frame rate. Softsink remembers your choice for each capture card and reuses it whenever that card is connected. If a saved mode stops working while the card is still plugged in, Softsink falls back to automatic selection.
+- **Automatic recovery and status messages**:
+  - **No Signal**: Shown when no capture card is connected or ready. Softsink automatically checks for devices every second and starts streaming as soon as one is available.
+  - **Camera Access Is Off** (macOS): Shown if macOS camera permission is disabled for Softsink. See the [macOS installation guide](installation.md#macos-permissions) to re-enable it.
+  - **Cannot Decode Video**: Shown over the last good frame if an MJPEG stream cannot be decoded for about a second; the message clears automatically once valid video resumes.
+  - If an active capture card is unplugged or encounters an error, Softsink automatically retries it if it is still connected, or switches to another connected card. If a capture card starts streaming but sends no picture yet, the window stays selected on a black screen until video arrives.
 
 ## Layouts and Window Controls
 
 ### Linux and Windows
 
-Softsink draws a borderless window with a minimum size of 640x360 logical pixels. Drag any window edge or corner to resize while the window is neither maximized nor fullscreen. In the **Framed** layout, Softsink rounds the top two corners on Linux while the window is not maximized; Windows 11 applies its standard corner rounding while the window is neither maximized nor snapped; and Windows 10 keeps the corners square. In the **Immersive** layout, corners are square on both platforms.
+Softsink uses a clean, borderless window (minimum size 640x360). When the window is not maximized or fullscreen, drag any edge or corner to resize it.
 
-Two layouts are available:
+You can switch between two layouts at any time:
 
-- **Framed** (default): Places a fixed header bar above the video. The left side holds icon buttons for five menus: **Source**, an arrow entering a square; **Mode**, a square wave; **Scale**, a square inside a dashed outline; **Orientation**, a rectangle with rotation arrows; and **Options**, a gear. **Options** stays open while you click its toggles. The mute button and volume slider follow when the source has audio. **Mode** and **Orientation** are unavailable while no source is open. The right side holds the copy button, toggles for the **Immersive** layout and fullscreen, and minimize, maximize, and close buttons. Drag the header bar to move the window, or double-click it to maximize or restore the window.
-- **Immersive**: Fills the entire window with video. Fullscreen always uses this layout. Moving the pointer or pressing `Tab` reveals a bottom bar with buttons for the side panel, copy, **Framed** layout, fullscreen, and close. The side panel holds **Source**, **Mode**, **Scale**, **Orientation**, and **Options**, with an **Audio** section above **Options** when the source has audio. The side panel stays open until you close it with its bar button, `Esc`, or a click outside the panel and bar. The bar slides away and the cursor hides 2 seconds after the last input unless the pointer rests over the bar, a control has keyboard focus, or the side panel is open. Drag the video to pan when the scaling mode allows it. To move the window on Linux, use your compositor's modifier+drag shortcut (such as `Super+drag` on GNOME); on Windows, switch to the **Framed** layout and drag the header bar.
+- **Framed** (default): Shows a compact header bar across the top of the window.
+  - **Left side**: Five icon menus—**Source** (arrow into square), **Mode** (square wave), **Scale** (resize outline), **Orientation** (rotating rectangle), and **Options** (gear)—followed by the mute button and volume slider when the card has audio. **Mode** and **Orientation** are disabled while no source is active. **Options** stays open while you click its toggles so you can change multiple settings at once.
+  - **Right side**: Copy frame button, **Immersive** layout toggle, Fullscreen toggle, and Minimize, Maximize, and Close buttons.
+  - **Window actions**: Drag empty space on the header bar to move the window, double-click it to maximize or restore, or right-click it to open the system window menu.
+- **Immersive**: Hides the header bar so video fills the entire window edge to edge (fullscreen always uses this layout).
+  - Move the pointer or press `Tab` to reveal a floating bottom bar with buttons for the **Side Panel**, **Copy Frame**, switching back to **Framed** layout (which also exits fullscreen), **Fullscreen**, and **Close**.
+  - The side panel holds **Source**, **Mode**, **Scale**, **Orientation**, **Audio** (when available), and **Options**. Close it with the side-panel button, `Esc`, or by clicking outside the panel and bar.
+  - The floating bar and mouse cursor automatically hide after 2 seconds of inactivity unless the pointer is over the controls, a control has keyboard focus, or the side panel is open.
+  - To move an Immersive window on Linux, use your desktop's window-move shortcut (such as `Super+drag` on GNOME). On Windows, switch to **Framed** layout and drag the header bar.
 
 ### macOS
 
-Softsink uses the system window borders with no separate system title bar and a minimum content size of 640x360 logical pixels, including the header bar. Outside fullscreen, Softsink's header bar sits at the top of the window: the standard macOS close, minimize, and zoom buttons are at its left end, followed by the five menus and the volume controls, and the copy and fullscreen buttons are on the right. There is no **Immersive** layout button and no Softsink minimize, maximize, or close button. Drag empty space in the header bar to move the window. Double-clicking it follows **Double-click a window's title bar to** in System Settings: **Fill** fills the screen, **Zoom** zooms the window, **Minimize** minimizes it, and **Do Nothing** does nothing.
+Softsink uses the standard macOS window frame with an integrated header bar (minimum size 640x360):
 
-The floating immersive controls appear only in fullscreen (`F11` or the fullscreen button), where the bottom bar has buttons for the side panel, copy, exit fullscreen, and close; revealing, auto-hiding, and side-panel behavior match the **Immersive** layout on Linux and Windows. In fullscreen, macOS shows its own title bar when the pointer reaches the top edge.
+- The standard macOS close, minimize, and zoom buttons appear on the left, followed by the five icon menus and audio controls; the copy and fullscreen buttons sit on the right.
+- Drag empty space in the header bar to move the window. Double-clicking empty space follows your macOS **Double-click a window's title bar to** setting (**Fill**, **Zoom**, **Minimize**, or **Do Nothing**).
+- Entering fullscreen (`F11` or the fullscreen button) switches to the auto-hiding floating bottom bar (with **Side Panel**, **Copy Frame**, **Exit Fullscreen**, and **Close**) and slide-out side panel. Moving the pointer to the top edge of the screen reveals the standard macOS title and menu bar.
 
 ### Android
 
-Softsink always runs full screen with the system bars hidden. Tap the video to show the bottom bar, which has only the side panel and copy buttons; every setting is in the side panel. The side panel stays open until you close it with its bar button, **Back**, or a tap outside the panel and bar. While the side panel is closed, the bar hides 2 seconds after the last input and **Back** exits the app. Video capture and audio stop while the app is in the background and resume when you return to it.
+Softsink always runs fullscreen with the Android status and navigation bars hidden:
 
-### Copying Frames
+- Tap anywhere on the video to reveal the floating bottom bar, which provides the **Side Panel** and **Copy Frame** buttons.
+- All controls (**Source**, **Mode**, **Scale**, **Orientation**, **Audio**, and **Options**) live in the side panel. Close the panel with its bar button, the **Back** button/gesture, or by tapping outside the panel and bar.
+- When the side panel is closed, the bottom bar hides automatically after 2 seconds of inactivity, and pressing **Back** exits Softsink.
+- Video capture and audio pause automatically whenever Softsink goes into the background and resume when you return.
 
-The copy button puts the current video frame on the clipboard with its rotation and flips applied. The image keeps the capture resolution, with width and height swapped at 90 and 270 degrees. It excludes the interface, scaling, zoom, pan, and black bars. The button is disabled while there is no video. After the frame is encoded, it shows a check for a second once the clipboard write succeeds on Windows, macOS, and Android, or once the compositor has processed the clipboard request on Linux (actual ownership is not guaranteed). When the floating bottom bar is used, the check also brings the bar back. On Linux, Softsink requests the clipboard while it still has focus and serves the PNG once ready, so you can switch windows and paste even before encoding finishes, as long as Softsink stays running.
+## Scaling, Zoom, and Pan
 
-### Keyboard Shortcuts
-
-| Linux and Windows | macOS | Action |
-| --- | --- | --- |
-| `F11` | `F11` | Toggle fullscreen (desktop only) |
-| `Esc` | `Esc` | Close an open menu, then the immersive side panel, then exit fullscreen (even while a control is focused) or clear keyboard focus outside fullscreen (desktop) |
-| `Tab` / `Shift+Tab` | `Tab` / `Shift+Tab` | Reveal and focus the floating bottom bar in immersive layouts, or move focus across controls in the header bar, bottom bar, or side panel (desktop only) |
-| Arrow keys | Arrow keys | Navigate open menus and submenus, or change the volume slider when focused (desktop only) |
-| `Enter` or `Space` | `Enter` or `Space` | Activate the focused control (desktop only) |
-| `Ctrl+C` | `Cmd+C` | Copy the current frame to the clipboard |
-| `Ctrl+=` or `Ctrl++` | `Cmd+=` or `Cmd++` | Zoom in around the center of the video area |
-| `Ctrl+-` | `Cmd+-` | Zoom out around the center of the video area |
-| `Ctrl+0` | `Cmd+0` | Reset zoom and pan |
-
-On desktop, global shortcuts continue to work while a control has keyboard focus. Android supports the `Ctrl` shortcuts (`Ctrl+C`, `Ctrl+=` or `Ctrl++`, `Ctrl+-`, and `Ctrl+0`) with a hardware keyboard.
-
-## Scaling
-
-Select a scaling mode from the header bar's **Scale** menu or the side panel's **Scale** section:
+Choose how video fits the window from the **Scale** menu (or the **Scale** section in the side panel):
 
 | Mode | Behavior | Zoom | Pan |
 | --- | --- | --- | --- |
-| **Fit** (default) | Fits the video inside the area and adds black bars when aspect ratios differ | Smooth, from 100% to 800% of the Fit size | Along any overflowing axis |
-| **Fill** | Scales the video to cover the area and crops the overflow | Smooth, from 100% to 800% of the Fill size | Along any overflowing axis |
-| **Stretch** | Scales width and height independently to fill the area | No | No |
-| **Integer** | Uses the largest whole-number multiple that fits, or shows 1x cropped when the video is larger than the area | Whole-number steps, capped at eight times the normal Integer size when zooming in | Along any overflowing axis |
-| **1:1** | Maps each video pixel to one physical screen pixel | No | Along any overflowing axis |
+| **Fit** (default) | Fits the entire picture inside the window, adding black bars if aspect ratios differ | Smooth, 100%–800% | When zoomed past the window edge |
+| **Fill** | Fills the entire window, cropping any overflow | Smooth, 100%–800% | Along any cropped edge |
+| **Stretch** | Stretches width and height independently to fill the window | No | No |
+| **Integer** | Scales by the largest whole-number multiple (1x, 2x, 3x, ...) that fits, or shows 1x cropped if the video is larger than the window | Whole-number steps, up to 8x the base multiple | Along any overflowing edge |
+| **1:1** | Maps each video pixel to one physical display pixel | No | Along any overflowing edge |
 
-- **Controls**: On desktop, scroll over uncovered video with the mouse wheel or touchpad to zoom around the pointer, use the zoom keyboard shortcuts to zoom around the center of the video area, and drag uncovered video with the primary mouse button to pan. On Android, pinch with two fingers to zoom and drag with one finger to pan when the video overflows the screen. Panning stops at the edges of the video.
-- **Resetting the view**: While zoomed, **Scale** shows the zoom level next to the selected mode, such as **Fill 250%** or **Integer 3x**, and offers **Reset Zoom**. **Reset Zoom** and `Ctrl+0` (`Cmd+0` on macOS) restore the default zoom and centered view. Changing the scaling mode, capture source, capture mode, or orientation also resets the view, while stream recovery on the same source and mode preserves it. Softsink does not save zoom or pan when you quit.
-- **Window resizing**: Zoom stays relative to the size of the video area in **Fit** and **Fill**. **Integer** keeps the chosen multiple when you resize the window, even if shrinking the window puts that multiple above the zoom-in limit. If the window grows enough for a higher multiple to fit, **Integer** uses the normal size.
+### Zooming and Panning Controls
 
-## Orientation
+- **Desktop**: Scroll with the mouse wheel or touchpad over the video to zoom toward the pointer, use the [keyboard shortcuts](#keyboard-shortcuts) to zoom around the center, and click and drag the video to pan.
+- **Android**: Pinch with two fingers to zoom, and drag with one finger to pan whenever the picture extends past the screen edge.
 
-Use the header bar's **Orientation** menu or the side panel's **Orientation** section to rotate the video 0, 90, 180, or 270 degrees clockwise. **Flip Horizontal** swaps the displayed left and right, and **Flip Vertical** swaps the displayed top and bottom. The flips are independent and apply after rotation. Softsink scales the resulting image and remembers the orientation for each capture device.
+Panning always stops at the edges of the video.
+
+### Resetting and Resizing
+
+- While zoomed in, the **Scale** menu shows your current zoom level (for example, **Fill 250%** or **Integer 3x**) along with a **Reset Zoom** button. You can also press `Ctrl+0` (`Cmd+0` on macOS) to reset zoom and pan.
+- Switching scaling mode, capture source, capture mode, or orientation resets zoom and pan; automatic stream recovery on the same source and mode keeps your view. Zoom and pan are not saved when you quit.
+- When you resize the window, **Fit** and **Fill** keep your relative zoom percentage, while **Integer** keeps its exact whole-number multiple (unless the window grows large enough to fit an even larger whole multiple).
+
+## Rotation and Flipping
+
+Open **Orientation** in the header bar or side panel to:
+
+- Rotate the video **0°**, **90°**, **180°**, or **270°** clockwise.
+- Toggle **Flip Horizontal** (mirror left/right) and **Flip Vertical** (flip top/bottom). Flips can be combined and are applied after rotation.
+
+Softsink remembers orientation settings separately for each capture card.
+
+## Copying a Frame
+
+Click the **Copy** button (or press `Ctrl+C`, or `Cmd+C` on macOS) to copy the current video frame to your clipboard as an image:
+
+- The copied image is saved at the capture card's full resolution with your rotation and flip settings applied (width and height are swapped at 90° and 270°).
+- UI controls, scaling, zoom, pan, and black bars are excluded.
+- The copy button is disabled when no video is playing. Once copied, the button briefly displays a checkmark (and reveals the floating bottom bar if it was hidden).
+- **Linux note**: Copying requires a Wayland desktop. You can switch to another window and paste right away even while large frames finish encoding, as long as Softsink remains open until you paste.
 
 ## Audio Passthrough
 
-Audio passthrough is enabled by default. Softsink plays audio from the same capture card as the active video source to the default system output (PipeWire on Linux, WASAPI on Windows, Core Audio on macOS, and AAudio on Android, requesting its low-latency playback mode). On Linux, Windows, and macOS, it captures through the card's system audio input. On Android, it reads PCM audio directly from the card's USB audio interfaces (UAC1 and UAC2) over the same USB access used for video, without requesting microphone access. While Softsink holds a card's audio function on Android, other apps cannot use that function, and Softsink releases it for Android when stopping or going to the background. When the kernel groups multiple audio functions on one USB card under a shared driver, Softsink leaves that driver attached if taking it would interrupt another bound audio or MIDI function; video continues, and Softsink audio may be unavailable. Audio starts and stops with the video stream.
+Audio passthrough is enabled automatically whenever your capture card has a paired audio input. Softsink plays the card's audio to your default output device and continuously keeps it in sync with low latency (roughly 10 ms of buffering). Audio starts and stops automatically with the video stream.
 
-- **Adaptive sync**: Keeps roughly 10 ms of audio buffered and subtly adjusts the resampling rate to absorb clock drift between the capture card and the output.
-- **Mute Playback on Connect**: By default, audio pairs automatically and starts muted in Softsink when you open or switch sources. Click the speaker mute button to unmute at the displayed level, or move the volume slider to unmute at the new level. Connecting does not change the input's recording level or mute. An audio retry keeps your choice while the source stays selected. The option applies again when Softsink reopens a source after **No Signal** or returns from the background on Android. While muted on connect, if the input fails to apply a volume change, Softsink stays muted and you can try again. Turn off **Mute Playback on Connect** under **Options** in the header bar or side panel to use the usual source or software mute settings on future connections.
-- **Controls**: Mute and volume changes take effect immediately, and moving the volume slider unmutes. By default, the volume slider and mute button each use the capture card's own input control when available: the system input control on Windows (always), on Linux when the card's active audio profile has an input route Softsink can control (for example, not under a pro-audio profile), and on macOS when the card exposes that control; and the card's own hardware volume or mute on the selected audio route over USB on Android when it is unambiguous. With a system control, Softsink shows and sets the same recording level or mute as system sound settings, follows changes made there, and shares that level and mute with other programs recording from the card. While muted on connect, the mute button shows Softsink's muted playback until you unmute. With either a system or hardware control, Softsink reads the input's current state without writing a default to it, keeps the balance between the card's channels when changing the level, silences its own playback at zero (even if the minimum system or hardware level is audible), and does not save or restore those values. When a control is unavailable on the system or card (or ambiguous on Android), it adjusts Softsink's own playback instead, saved in the `audio_software_volume` and `audio_software_muted` settings. Turn on **Force Software Volume** under **Options** in the header bar or side panel (off by default, selectable at any time) to make both the mute button and volume slider control only Softsink's own playback using those saved settings, leaving the system or hardware level wherever it is.
-- **Missing or unavailable audio**: If a source has no paired audio input, Softsink hides the audio controls. If the source has an audio input that cannot start (including a 5-second startup timeout) or stops (including when a Windows stream failure halts audio), the mute button shows a dimmed speaker with an X and the volume slider is disabled while Softsink retries about once per second. On Android:
-  - While the card sends successful but empty packets (for example, with no HDMI signal), Softsink keeps playback open and plays silence until samples arrive.
-  - Softsink restarts the card's audio (keeping its hold on that audio function while retrying it, so Android's driver is not reattached) when about one second of USB packets in a row fail, when the incoming sample rate on a UAC2 card with a read-only clock drifts more than about 2% from the configured rate over a few seconds (for example, when the source switches between 48 kHz and 44.1 kHz), and on other temporary failures such as a clock reporting 0 Hz or a rate the interface cannot carry; these retry about once per second.
-  - Unsupported formats or rates, a setup request the card rejects, or an audio function that cannot be isolated from another bound function mark audio unavailable without retrying until the source is selected again.
+### Mute Playback on Connect
 
-## Stats Readout
+By default, **Mute Playback on Connect** is turned on under **Options**. Whenever you open Softsink, switch capture cards, recover from **No Signal**, or return from the background on Android, audio starts muted inside Softsink so you are not surprised by sudden loud sound.
 
-Turn on **Show Stats** under **Options** in the header bar or side panel to display an overlay in the top-left corner of the video area while video streams:
+- Click the speaker button to unmute at the shown volume, or move the volume slider to unmute at the new level.
+- Connecting never alters your capture card's system or hardware recording volume.
+- Turn off **Mute Playback on Connect** under **Options** if you want audio to play immediately whenever a source connects.
 
-- **Stream header**: Active pixel format, resolution, configured frame rate, and measured presentation rate in FPS.
-- **Timing table**: Average (`avg`), 99th percentile (`99%`), and maximum (`max`) times in milliseconds over the last 5 seconds, refreshed once per second:
-  - **Latency**: From the capture timestamp to the present call. Click **Latency** or its arrow to expand or collapse its three stages: **Transfer** (capture to buffer dequeue), **Decode** (buffer copy and MJPEG decode), and **Render** (decode ready to present). On Android, **Transfer** starts when the capture thread reaps the first USB request containing a UVC packet for a frame, even if that packet has only a header. Both **Transfer** and total **Latency** exclude time before the thread reaps that request.
-  - **Frame Time**: Gap between consecutive present calls.
-- **Audio row**: Shown only when the source has a paired audio input. Reports current buffer depth in milliseconds and buffer underruns for the active stream, refreshed with the table; shows `-` while audio starts and `unavailable` when audio cannot start or has stopped. Click **Audio** or its arrow to expand or collapse indented **Volume** and **Mute** rows (collapsed by default), each reporting which control your edits change: `system` (the operating system's control on Linux, Windows, and macOS), `hardware` (the card's own control, set directly by Softsink on Android), `software` (Softsink's own playback), or `software (forced)` when **Force Software Volume** is on. Each shows `-` until audio has started and `unavailable` while audio is unavailable. Starting muted on connect does not change what the **Mute** row reports.
-- **Graphs**: Per-frame plots covering the last 5 seconds. The latency graph scales to twice the median latency (rounded up to a multiple of 5 ms). The frame-time graph scales to twice the configured frame interval, so a steady stream sits at mid-height and a dropped frame reaches the top.
+### Volume and Mute Controls
 
-Before initial figures arrive, or whenever no frame has been presented for more than a second, measured values display `-` and the graphs stay empty.
+Mute and volume changes take effect immediately, and dragging the volume slider automatically unmutes.
 
-## Screen Blanking
+- **Default behavior (input control)**: When available, Softsink controls the capture card's own audio input level and mute—matching your system sound settings on Windows, macOS, and Linux (when the card's active audio profile exposes an input control; for example, not under a PipeWire pro-audio profile), or the card's hardware volume and mute over USB on Android. Softsink preserves your existing input level and left/right channel balance, silences playback completely at 0%, and stays in sync if you change the level in system settings.
+- **Software fallback & Force Software Volume**: If a card does not expose a controllable input level or mute, Softsink automatically adjusts its own playback volume instead. You can also turn on **Force Software Volume** under **Options** at any time to make Softsink's slider and mute button affect **only Softsink's own playback**—leaving system and hardware recording levels untouched (helpful if another app, such as OBS, is recording from the same capture card).
 
-While **Keep Screen Awake** is on (the default), Softsink inhibits screen blanking for as long as it runs, even when no capture device is connected or no video is streaming. It uses `org.freedesktop.ScreenSaver` on the session D-Bus on Linux, `SetThreadExecutionState` on Windows, an IOKit display sleep assertion on macOS, and `KEEP_SCREEN_ON` on Android. Softsink releases the hold when you turn the option off or when it exits. On Android, `KEEP_SCREEN_ON` applies to Softsink's window, so it takes effect only while the app is in the foreground.
+### Android USB Audio
 
-Turn off **Keep Screen Awake** under **Options** in the header bar or side panel to let the screen blank. The toggle and saved setting always reflect your choice, even when the platform's sleep-inhibition service is unavailable.
+On Android, Softsink reads audio directly from the capture card over USB alongside the video, so no microphone permission is needed:
 
-## Settings
+- While Softsink is in the foreground, other apps cannot use that capture card's USB audio; Softsink releases it automatically when you switch away or exit.
+- If a capture card shares its USB audio interface with another active audio or MIDI device on Android, Softsink leaves that device alone so it isn't interrupted (video continues normally, though Softsink audio may be unavailable).
+- If your HDMI source is silent or disconnected, Softsink stays ready and plays silence until audio arrives. Temporary USB glitches or sample-rate changes (such as switching between 48 kHz and 44.1 kHz) recover automatically.
 
-Settings are stored by platform:
+### When Audio Is Unavailable
 
-- **Linux**: `$XDG_CONFIG_HOME/softsink/config.toml` when `XDG_CONFIG_HOME` is an absolute path, or `~/.config/softsink/config.toml` otherwise.
-- **Windows**: `%APPDATA%\Softsink\config.toml`.
-- **macOS**: `~/Library/Application Support/dev.petris.softsink/config.toml`.
-- **Android**: Inside the app's private storage (no user-visible file).
+- If a capture card has no audio input, the audio controls are hidden.
+- If a card's audio input cannot start or drops out, the speaker icon turns into a dimmed speaker with an **X** and the slider is disabled while Softsink automatically retries about once per second.
 
-| Key | Description |
-| --- | --- |
-| `preferred_capture_source` | Name of the last manually selected capture source (string), omitted by default |
-| `capture_mode_by_source` | Per-device saved capture modes (table keyed by device name), empty by default. Each entry holds `pixel` (`mjpeg`, `yuyv`, or `nv12`), positive integer `width` and `height`, and `interval` with positive integer `numerator` and `denominator` |
-| `video_orientation_by_source` | Per-device rotation and flips (table keyed by device name), omitted when empty and for devices at the default orientation. Each entry accepts `rotation` (`"0"`, `"90"`, `"180"`, or `"270"`, `"0"` by default), `flip_horizontal` (`false` by default), and `flip_vertical` (`false` by default) |
-| `video_scale_mode` | Scaling mode (`fit`, `fill`, `stretch`, `integer`, or `native`), `fit` by default |
-| `window_layout` | Window layout on Linux and Windows (`framed` or `immersive`), `framed` by default |
-| `window_size` | Logical `[width, height]` of two positive integers, omitted by default. Softsink tracks sizes reported on desktop or Android while unmaximized and non-fullscreen and saves the size on exit |
-| `keep_screen_awake` | Whether Softsink inhibits screen blanking while running, `true` by default |
-| `stats_visible` | Whether the stats readout is enabled, `false` by default |
-| `stats_latency_expanded` | Whether the latency breakdown is expanded in the stats readout, `false` by default |
-| `stats_audio_expanded` | Whether the audio control breakdown is expanded in the stats readout, `false` by default |
-| `audio_software_controls_only` | Whether the mute button and volume slider always control only Softsink's own playback, `false` by default |
-| `audio_mute_playback_on_connect` | Whether Softsink starts playback muted when you open or switch sources, `true` by default |
-| `audio_software_muted` | Whether Softsink's own playback is muted, `false` by default. Used when `audio_software_controls_only` is enabled or no system or hardware mute control is available, except on connect while `audio_mute_playback_on_connect` is enabled |
-| `audio_software_volume` | Softsink's own playback volume (`0.0` to `1.0`), `1.0` by default, saved when a slider drag ends. Used when `audio_software_controls_only` is enabled or no system or hardware volume control is available |
+## Keeping the Screen Awake
 
-If the file is missing, Softsink starts with default settings. Unknown or retired keys and invalid values are treated as missing and fall back to their defaults. Valid sibling entries in `capture_mode_by_source` and `video_orientation_by_source` are kept when another device entry is invalid. Startup makes no changes on disk, and a later ordinary save writes a clean file with only the current recognized settings.
+**Keep Screen Awake** is turned on by default under **Options**. While enabled, Softsink prevents your display from dimming or sleeping for as long as Softsink is running (on Android, while Softsink is in the foreground)—even when no capture card is connected yet.
 
-If the file has malformed TOML syntax, Softsink prompts before connecting to any capture or audio device. Choosing **Quit** or dismissing the prompt (including closing the window on desktop or pressing **Back** on Android) exits and preserves the exact file on disk. Choosing **Continue with Defaults** starts capture with default settings and permits a later ordinary save, including saving the window size on exit when reported on desktop or Android, to replace the file.
+Turn off **Keep Screen Awake** under **Options** to allow normal screen blanking and display sleep.
+
+## Performance Stats Overlay
+
+Turn on **Show Stats** under **Options** to display a compact performance overlay in the top-left corner while video is streaming:
+
+- **Stream summary**: Active pixel format, resolution, target frame rate, and measured presentation rate (FPS).
+- **Timing table**: Average (`avg`), 99th percentile (`99%`), and maximum (`max`) times in milliseconds over the last 5 seconds (updated once per second):
+  - **Latency**: Total time from capture to display. Click **Latency** (or its arrow) to expand its three stages: **Transfer**, **Decode**, and **Render**. *(On Android, transfer timing begins when Softsink receives the first USB packet for a frame, so reported transfer and total latency reflect processing from that point onward.)*
+  - **Frame Time**: Time between consecutive displayed frames.
+- **Audio** *(shown when the source has audio)*: Current buffer depth in milliseconds and buffer underrun count. Click **Audio** (or its arrow) to expand **Volume** and **Mute** rows showing whether each is using `system`, `hardware`, `software`, or `software (forced)`.
+- **Live graphs**: Rolling 5-second plots for **Latency** and **Frame Time**. On the frame-time graph, a smooth stream sits near the middle line, while dropped frames spike toward the top.
+
+While starting up—or whenever no new frame arrives for more than a second—values show `-` and the graphs stay blank.
+
+## Keyboard Shortcuts
+
+| Linux & Windows | macOS | Action |
+| --- | --- | --- |
+| `F11` | `F11` | Toggle fullscreen *(desktop only)* |
+| `Esc` | `Esc` | Close an open menu, close the side panel, exit fullscreen, or clear keyboard focus |
+| `Tab` / `Shift+Tab` | `Tab` / `Shift+Tab` | Reveal the floating bottom bar in Immersive/fullscreen mode and move focus between controls *(desktop only)* |
+| Arrow keys | Arrow keys | Navigate open menus and submenus, or adjust the volume slider when focused *(desktop only)* |
+| `Enter` or `Space` | `Enter` or `Space` | Activate the focused control *(desktop only)* |
+| `Ctrl+C` | `Cmd+C` | Copy the current frame to the clipboard |
+| `Ctrl+=` or `Ctrl++` | `Cmd+=` or `Cmd++` | Zoom in around the center of the video |
+| `Ctrl+-` | `Cmd+-` | Zoom out around the center of the video |
+| `Ctrl+0` | `Cmd+0` | Reset zoom and pan |
+
+On desktop, global shortcuts continue to work even while a control has keyboard focus. On Android, `Esc`, `Ctrl+C`, `Ctrl+=`/`Ctrl++`, `Ctrl+-`, and `Ctrl+0` work with a connected hardware keyboard.
+
+## Configuration File
+
+Softsink saves your preferences automatically—you never need to edit the configuration file manually. If you want to back up, copy, or inspect your settings, `config.toml` is stored at:
+
+- **Linux**: `$XDG_CONFIG_HOME/softsink/config.toml` (when `XDG_CONFIG_HOME` is an absolute path), otherwise `~/.config/softsink/config.toml`
+- **Windows**: `%APPDATA%\Softsink\config.toml`
+- **macOS**: `~/Library/Application Support/dev.petris.softsink/config.toml`
+- **Android**: Private app storage (managed automatically by Softsink)
+
+### Settings Reference
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `preferred_capture_source` | *(omitted)* | Name of the last manually selected capture source |
+| `capture_mode_by_source` | `{}` | Saved capture mode per device name (`pixel`: `"mjpeg"`, `"yuyv"`, or `"nv12"`; positive `width` and `height`; `interval` with positive `numerator` and `denominator`) |
+| `video_orientation_by_source` | *(omitted)* | Saved orientation per device name (`rotation`: `"0"`, `"90"`, `"180"`, or `"270"`; `flip_horizontal` and `flip_vertical` booleans) |
+| `video_scale_mode` | `"fit"` | Scaling mode: `"fit"`, `"fill"`, `"stretch"`, `"integer"`, or `"native"` (`1:1`) |
+| `window_layout` | `"framed"` | Window layout on Linux and Windows: `"framed"` or `"immersive"` |
+| `window_size` | *(omitted)* | Saved `[width, height]` in logical pixels (recorded on exit when not maximized or fullscreen) |
+| `keep_screen_awake` | `true` | Prevent screen blanking while Softsink runs |
+| `stats_visible` | `false` | Show the performance stats overlay |
+| `stats_latency_expanded` | `false` | Expand the Transfer/Decode/Render latency breakdown in the stats overlay |
+| `stats_audio_expanded` | `false` | Expand the Volume/Mute control rows in the stats overlay |
+| `audio_mute_playback_on_connect` | `true` | Start audio muted in Softsink when opening or switching sources |
+| `audio_software_controls_only` | `false` | Always use Softsink's own playback volume and mute instead of system or hardware controls |
+| `audio_software_muted` | `false` | Saved software mute state (used when software controls are active) |
+| `audio_software_volume` | `1.0` | Saved software playback volume from `0.0` to `1.0` (used when software controls are active) |
+
+### Invalid or Corrupted Configuration
+
+- Missing or unrecognized keys and invalid individual values safely fall back to their defaults without affecting other valid settings.
+- If `config.toml` has a TOML syntax error, Softsink displays a **Could Not Read config.toml** prompt before connecting to any device so your file is not silently overwritten:
+  - Choose **Quit** (or close the window, or press **Back** on Android) to exit and keep the file untouched so you can fix it.
+  - Choose **Continue with Defaults** to run with default settings; the file will be replaced the next time Softsink saves settings (including when saving the window size on exit).

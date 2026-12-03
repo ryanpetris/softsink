@@ -1,95 +1,136 @@
 # Installation
 
-Packages, archives, and a `SHA256SUMS` checksum file are published on the [latest release](https://github.com/ryanpetris/softsink/releases/latest) page.
+Packages, portable archives, and a `SHA256SUMS` checksum file are available on the [Releases page](https://github.com/ryanpetris/softsink/releases/latest).
 
-Supported platforms:
+## Supported Platforms
 
-- **Linux**: x86-64.
-- **Windows**: Windows 10 and 11 on x86-64.
-- **macOS**: macOS 14.2 or newer on Apple Silicon.
-- **Android**: Android 10 or newer on arm64 phones and tablets with USB host (OTG) support.
+| Platform | Architecture | Minimum Version | Download |
+| --- | --- | --- | --- |
+| **Linux** | x86-64 | Arch Linux, Ubuntu 26.04, Debian 13, or compatible | `.pkg.tar.zst`, `.deb`, or `.tar.gz` |
+| **Windows** | x86-64 | Windows 10 or 11 | `.zip` |
+| **macOS** | Apple Silicon (`arm64`) | macOS 14.2 or newer | `.zip` |
+| **Android** | `arm64` | Android 10 or newer (with USB OTG) | `.apk` |
+
+- [Linux](#linux)
+- [Windows](#windows)
+- [macOS](#macos)
+- [Android](#android)
+- [Verifying Downloads](#verifying-downloads)
 
 ## Linux
 
 ### Distribution Packages
 
-Native packages target Linux x86-64 systems:
+Native packages install `softsink` on your `PATH`, add an application menu entry and icons, install documentation and third-party notices, and pull in required runtime libraries. To upgrade later, download the newer package and run the same install command—your saved settings are preserved.
 
-- **Arch Linux**: built against the Ubuntu 26.04 baseline (glibc 2.43).
-- **Ubuntu 26.04 (`resolute`)**: uses the `resolute` `.deb` package.
-- **Debian 13 (`trixie`)**: compiled natively on Debian 13 with Debian 13 libraries (`trixie` `.deb` package).
+- **Arch Linux** (built against glibc 2.43):
 
-Install on Arch Linux:
+  ```sh
+  sudo pacman -U softsink-*-x86_64.pkg.tar.zst
+  ```
 
-```sh
-sudo pacman -U softsink-*-x86_64.pkg.tar.zst
-```
+- **Ubuntu 26.04 (`resolute`)**:
 
-Install on Ubuntu 26.04 (substitute `trixie` for Debian 13):
+  ```sh
+  sudo apt install ./softsink_*resolute_amd64.deb
+  ```
 
-```sh
-sudo apt install ./softsink_*resolute_amd64.deb
-```
+- **Debian 13 (`trixie`)**:
 
-Distribution packages install `softsink` on your `PATH`, add an application menu entry and icons, install documentation and third-party notices, and pull in runtime library dependencies. To upgrade, download the newer package and run the same command; saved settings are preserved.
+  ```sh
+  sudo apt install ./softsink_*trixie_amd64.deb
+  ```
 
-### Portable Tar Archive
+### Portable Archive (Other Distributions)
 
-`softsink-<version>-linux-amd64.tar.gz` contains the `softsink` executable (Ubuntu 26.04 glibc 2.43 baseline), desktop entry, icons, documentation, checksums, and third-party notices.
+`softsink-<version>-linux-amd64.tar.gz` contains the `softsink` executable (built against glibc 2.43), desktop entry, icons, documentation, checksums, and third-party notices.
 
-Extract the archive, ensure the [runtime requirements](#runtime-requirements) are installed on your distribution, and run `./softsink` from the extracted directory.
+Extract the archive, make sure the [system requirements](#linux-requirements) below are installed on your distribution, and launch `./softsink` from the extracted folder.
 
-### Runtime Requirements
+### Linux Requirements
 
 Softsink on Linux requires:
 
-- **Graphics and Wayland**: The Vulkan loader and a Vulkan driver whose Wayland surface supports mailbox presentation, opaque and pre-multiplied composite alpha, and `Bgra8Unorm` or `Rgba8Unorm`.
-- **Client libraries**: Wayland (`libwayland-client`), `libxkbcommon`, PipeWire (`libpipewire-0.3`), and ALSA (`libasound`).
-- **Audio passthrough**: A running PipeWire server with its ALSA plugin (`pipewire-audio` on Arch Linux) and WirePlumber to expose ALSA devices. This applies to both distribution packages and the portable archive.
+- **Display and graphics**: A Wayland desktop with a Vulkan-capable GPU driver that supports low-latency mailbox presentation.
+- **Audio passthrough**: A running PipeWire audio server with WirePlumber (and `pipewire-audio` on Arch Linux) so your capture card's audio input is available. This applies to both distribution packages and the portable archive.
+- **System libraries** (for the portable archive; distribution packages install these automatically): Vulkan loader (`libvulkan`), Wayland client (`libwayland-client`), `libxkbcommon`, PipeWire (`libpipewire-0.3`), and ALSA (`libasound`).
 
 ### Launching
 
-Open **Softsink** from your application menu or run `softsink` from a terminal. The only command-line option is `--version`, which prints the build version.
+Open **Softsink** from your application menu or run `softsink` in a terminal. Run `softsink --version` to print the installed version.
 
 ## Windows
 
-Download `softsink-<version>-windows-amd64.zip` from the latest release, extract it, and run `softsink.exe`. Running `softsink --version` from a terminal prints the build version.
+1. Download `softsink-<version>-windows-amd64.zip` from the [Releases page](https://github.com/ryanpetris/softsink/releases/latest) and extract it to a folder of your choice.
+2. Run `softsink.exe`. You can also run `softsink --version` from a terminal to check the installed version.
 
-`softsink.exe` is unsigned, so the first launch can show a SmartScreen "Windows protected your PC" prompt. Choose **More info**, then **Run anyway**.
+Because `softsink.exe` is not code-signed, Windows SmartScreen may display a **"Windows protected your PC"** prompt on first launch. Select **More info**, then **Run anyway**.
 
-Requirements and permissions:
+### Windows Requirements and Permissions
 
-- **Graphics**: A GPU driver with Vulkan or DirectX 12 that supports mailbox presentation. Softsink automatically selects a compatible driver.
-- **Windows N editions**: Install the Media Feature Pack for camera capture.
-- **Camera and microphone access**: If no video appears, open **Settings > Privacy & security > Camera** on Windows 11 (or **Settings > Privacy > Camera** on Windows 10) and allow desktop apps to access the camera. Check **Settings > Privacy & security > Microphone** on Windows 11 (or **Settings > Privacy > Microphone** on Windows 10) for audio. Audio pairs automatically with the capture card's own audio input.
+- **Graphics**: A GPU driver with Vulkan or DirectX 12 support (Softsink automatically selects a compatible driver).
+- **Windows N editions**: Install Microsoft's **Media Feature Pack** to enable video capture.
+- **Camera and microphone access**: If no video appears, allow desktop apps to access the camera in **Settings > Privacy & security > Camera** (Windows 11) or **Settings > Privacy > Camera** (Windows 10). If there is no audio, check the matching **Microphone** privacy setting as well—Windows treats capture card audio inputs as microphones.
 
 ## macOS
 
-Download `softsink-<version>-macos-arm64.zip` from the latest release, unzip it, and move `Softsink.app` to `Applications`.
+1. Download `softsink-<version>-macos-arm64.zip` from the [Releases page](https://github.com/ryanpetris/softsink/releases/latest) and unzip it.
+2. Move `Softsink.app` to your **Applications** folder.
+3. On first launch, macOS blocks the app because it is ad-hoc signed and not notarized. After trying to open it once, go to **System Settings > Privacy & Security** and click **Open Anyway**.
 
-The app is ad-hoc signed and not notarized, so macOS blocks the first launch. After attempting to open it, open **System Settings > Privacy & Security** and choose **Open Anyway**, or remove the quarantine attribute from a terminal:
+Alternatively, you can clear the macOS quarantine flag from Terminal:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Softsink.app
 ```
 
-macOS asks for camera and microphone access on first use. If camera access is denied, the window shows **Camera Access Is Off**; if microphone access is denied, there is no audio. Turn access back on under **System Settings > Privacy & Security > Camera** or **Microphone**.
+### macOS Permissions
+
+macOS asks for **Camera** and **Microphone** access the first time you use Softsink:
+
+- If **Camera** access is denied, the window displays **Camera Access Is Off**.
+- If **Microphone** access is denied, video plays without audio.
+
+You can change these permissions at any time under **System Settings > Privacy & Security > Camera** and **Microphone**.
 
 ## Android
 
-Download `softsink-<version>-android-arm64.apk` from the latest release and install it by opening the file on the device (allow installs from that source if Android asks) or by running `adb install -r softsink-<version>-android-arm64.apk`.
+1. Download `softsink-<version>-android-arm64.apk` from the [Releases page](https://github.com/ryanpetris/softsink/releases/latest).
+2. Open the APK on your phone or tablet to install it (allow installing from that source if Android prompts you), or install it from a computer with:
 
-Release APKs are signed with Softsink's release key (`CN=Softsink`). To verify the signature before installing, run `apksigner verify --print-certs softsink-<version>-android-arm64.apk` (from the Android SDK build-tools) and compare the certificate's SHA-256 fingerprint with:
+   ```sh
+   adb install -r softsink-<version>-android-arm64.apk
+   ```
+
+### Connecting and Permissions
+
+- **USB OTG**: Connect your capture card using a USB OTG adapter or USB-C hub. Android will offer to open Softsink automatically whenever you plug in a capture card.
+- **Permissions**: Softsink asks for **Camera** permission (Android requires this before granting USB access to video devices) and USB access to the capture card. Both video and audio are read directly over USB—Softsink does not request microphone permission.
+- **Graphics**: Requires a device with Vulkan support.
+- **Android 10 note**: Some unpatched Android 10 devices have an OS limitation that prevents apps from accessing USB video devices.
+
+### Verifying the Android APK Signature
+
+Official release APKs are signed with Softsink's release key (`CN=Softsink`). To verify an APK before installing, run `apksigner` (from the Android SDK build-tools):
+
+```sh
+apksigner verify --print-certs softsink-<version>-android-arm64.apk
+```
+
+Confirm that the signer certificate's SHA-256 digest matches:
 
 ```text
 28a14a3dcd7bc232821627c3ce3b0fd0e8e9d24a1cb55151f442fe3bebd64961
 ```
 
-Connecting and permissions:
+## Verifying Downloads
 
-- **USB OTG**: Connect the capture card through a USB OTG adapter or hub. Android offers to open Softsink when a capture card is plugged in.
-- **Permissions**: Softsink asks for camera access (`CAMERA`, which Android requires before granting USB access to video devices) and USB access to the card. Both video and audio are read over that USB access, without requesting microphone access.
-- **Graphics**: Requires Vulkan with mailbox presentation.
-- **Android 10**: Some unpatched Android 10 devices cannot grant USB access to video devices to apps at all. This is an Android 10 platform limitation.
+Every release includes a `SHA256SUMS` file with SHA-256 checksums for all published packages and archives. To verify a downloaded file against `SHA256SUMS`:
 
-See [Using Softsink](usage.md) for controls, capture modes, scaling, audio passthrough, and the stats overlay.
+- **Linux**: `sha256sum --ignore-missing -c SHA256SUMS`
+- **macOS**: `shasum -a 256 --ignore-missing -c SHA256SUMS`
+- **Windows (PowerShell)**: Run `Get-FileHash <downloaded-file> -Algorithm SHA256` and compare the hash with the matching line in `SHA256SUMS`.
+
+---
+
+Ready to plug in and watch? Continue to [Using Softsink](usage.md).
