@@ -20,18 +20,19 @@ This guide explains how to compile Softsink from source and build release packag
   - By default, Softsink builds and statically links a bundled `libjpeg-turbo`. Set `TURBOJPEG_SOURCE=pkg-config` to link a system `libjpeg-turbo` 3.0 or newer instead (which removes the `cmake` and `nasm` requirements).
 - `libclang` and Linux kernel headers (`linux/videodev2.h`).
 - PipeWire and ALSA development libraries.
+- Python 3 for the packaging tests.
 
 **Debian and Ubuntu:**
 
 ```sh
 sudo apt-get install build-essential cmake libasound2-dev libclang-dev \
-  libpipewire-0.3-dev linux-libc-dev nasm pkg-config
+  libpipewire-0.3-dev linux-libc-dev nasm pkg-config python3
 ```
 
 **Arch Linux:**
 
 ```sh
-sudo pacman -S base-devel clang cmake nasm pkgconf libpipewire alsa-lib
+sudo pacman -S base-devel clang cmake nasm pkgconf libpipewire alsa-lib python
 ```
 
 ### Build and Run
@@ -47,6 +48,7 @@ To build a release executable or run the test suite:
 ```sh
 cargo build --locked --release
 cargo test --locked
+python3 -m unittest discover -s tools
 ```
 
 ## Windows

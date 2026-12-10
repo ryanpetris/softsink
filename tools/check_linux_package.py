@@ -1,4 +1,5 @@
 """Check package contents and runtime libraries without opening a window."""
+from configparser import ConfigParser
 import ctypes
 import hashlib
 import json
@@ -21,6 +22,19 @@ def check_files(listed, expected):
     for path in listed:
         if not path.is_file() or path.is_symlink():
             raise ValueError(f"Expected a regular package file: {path}")
+
+
+def check_desktop_entry(path):
+    # Desktop entry groups do not inherit options.
+    entry = ConfigParser(interpolation=None, delimiters=("=",), default_section="")
+    entry.optionxform = str
+    with path.open(encoding="utf-8") as stream:
+        entry.read_file(stream)
+    expected = {"Exec": "softsink", "Icon": DESKTOP, "StartupWMClass": DESKTOP}
+    if not entry.has_section("Desktop Entry") or any(
+        entry["Desktop Entry"].get(key) != value for key, value in expected.items()
+    ):
+        raise ValueError("Incorrect desktop entry")
 
 
 def check(kind, version):
@@ -71,11 +85,8 @@ def check(kind, version):
 
     if (doc / "VERSION").read_text() != version + "\n":
         raise ValueError("Incorrect contents in VERSION")
-    entry = desktop.read_text().splitlines()
-    if not {"Exec=softsink", f"Icon={DESKTOP}", f"StartupWMClass={DESKTOP}"} <= set(entry):
-        raise ValueError("Incorrect desktop entry")
-    with binary.open("rb") as stream:
-        check_elf(stream.read(20))
+    check_desktop_entry(desktop)
+    check_elf(binary)
     if not os.access(binary, os.X_OK):
         raise ValueError("The packaged binary must be executable")
     linked = run("ldd", str(binary))

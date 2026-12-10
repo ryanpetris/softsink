@@ -1,10 +1,14 @@
 """Check release archive contents."""
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import plistlib
+import shutil
+import subprocess
 import sys
 import tarfile
+import tempfile
 import zipfile
 
 DOCUMENTS = {"README.md", "docs/building.md", "docs/installation.md",
@@ -14,8 +18,20 @@ PORTABLE = DOCUMENTS | {"softsink", "LICENSE", "SHA256SUMS",
                         f"{DESKTOP}.desktop", f"{DESKTOP}.png", f"{DESKTOP}.svg"}
 
 
-def check_elf(header):
-    if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
+def check_elf(path):
+    elf = subprocess.run(
+        ["readelf", "--file-header", "--program-headers", "--wide", str(path)],
+        env={**os.environ, "LC_ALL": "C"}, capture_output=True, text=True,
+    )
+    fields = {key: value.strip() for key, _, value in (
+        line.strip().partition(":") for line in elf.stdout.splitlines()
+    )}
+    if (elf.returncode or elf.stderr or fields.get("Class") != "ELF64"
+            or fields.get("Data") != "2's complement, little endian"
+            or fields.get("OS/ABI") not in {"UNIX - System V", "UNIX - GNU"}
+            or fields.get("Machine") != "Advanced Micro Devices X86-64"
+            or fields.get("Type") not in {"EXEC (Executable file)", "DYN (Position-Independent Executable file)"}
+            or "\n  LOAD " not in elf.stdout):
         raise ValueError("Distribution packages require a Linux x86-64 executable")
 
 
@@ -41,7 +57,11 @@ def check(path, version):
             raise ValueError("Unexpected files in the archive")
         if archive.extractfile(files["VERSION"]).read() != version.encode("ascii") + b"\n":
             raise ValueError("Archive version does not match SOFTSINK_VERSION")
-        check_elf(archive.extractfile(files["softsink"]).read(20))
+        with tempfile.TemporaryDirectory() as work:
+            binary = Path(work) / "softsink"
+            with archive.extractfile(files["softsink"]) as source, binary.open("wb") as destination:
+                shutil.copyfileobj(source, destination)
+            check_elf(binary)
         checksums = "".join(
             f"{hashlib.sha256(archive.extractfile(files[name]).read()).hexdigest()}  ./{name}\n"
             for name in sorted(files.keys() - {"SHA256SUMS"})

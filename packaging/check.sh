@@ -15,7 +15,7 @@ require_absent() {
 case "$kind" in
   arch)
     require_absent pacman -Qq softsink
-    pacman -Syu --noconfirm --needed python vulkan-swrast
+    pacman -Syu --noconfirm --needed binutils python vulkan-swrast
     # The base image skips package documentation to save space.
     sed -i '/^NoExtract.*usr\/share\/doc\/\*/a NoExtract = !usr/share/doc/softsink/*' /etc/pacman.conf
     pacman -U --noconfirm /input.pkg.tar.zst
@@ -29,7 +29,7 @@ case "$kind" in
     apt-get update
     # The Ubuntu base image filters package documentation.
     apt-get install -y --no-install-recommends \
-      -o 'DPkg::Options::=--path-include=/usr/share/doc/softsink/*' python3 /input.deb
+      -o 'DPkg::Options::=--path-include=/usr/share/doc/softsink/*' binutils python3 /input.deb
     python3 tools/check_linux_package.py "$kind" "$version"
     apt-get purge -y softsink
     require_absent dpkg-query -W softsink
@@ -37,7 +37,7 @@ case "$kind" in
   tar)
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
-    apt-get install -y --no-install-recommends python3 libvulkan1 mesa-vulkan-drivers \
+    apt-get install -y --no-install-recommends binutils python3 libvulkan1 mesa-vulkan-drivers \
       libwayland-client0 libxkbcommon0 libpipewire-0.3-0t64 libasound2t64
     python3 tools/check_release_archive.py /input.tar.gz "$version"
     work=$(mktemp -d)
