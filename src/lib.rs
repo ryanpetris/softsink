@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -36,11 +36,6 @@ use render::Renderer;
 use scale::View;
 use settings::{LoadError, Settings};
 use ui::{CopyInput, Ui};
-
-/// The deadline an otherwise idle loop waits for. Winit runs no callback after
-/// a wake that carries only clipboard events unless a deadline is set, and a
-/// paste request from another program is such a wake.
-const IDLE: Duration = Duration::from_secs(3600);
 
 #[cfg(any(target_os = "android", test))]
 #[derive(Default)]
@@ -300,11 +295,19 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             Event::ModeFailed(source, mode) => ui.forget_mode(&source, mode),
+            #[cfg(not(target_os = "windows"))]
             Event::Encoded(png) => {
                 if let Some(clipboard) = &mut session.clipboard
                     && let Err(error) = clipboard.publish(png)
                 {
                     eprintln!("Cannot copy the frame: {error}");
+                }
+            }
+            #[cfg(target_os = "windows")]
+            Event::ClipboardCopied => {
+                ui.copied();
+                if let Some(renderer) = renderer {
+                    renderer.window.request_redraw();
                 }
             }
             Event::Status(status) => {
@@ -542,6 +545,7 @@ impl ApplicationHandler<Event> for App {
             self.redraw_at = None;
             renderer.window.request_redraw();
         }
+        #[cfg(not(target_os = "windows"))]
         if let Some(session) = self.startup.session_mut()
             && let Some(clipboard) = &mut session.clipboard
         {
@@ -551,14 +555,18 @@ impl ApplicationHandler<Event> for App {
                     renderer.window.request_redraw();
                 }
             }
-            let wake = self.redraw_at.unwrap_or_else(|| Instant::now() + IDLE);
-            event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
-        } else {
-            event_loop.set_control_flow(
-                self.redraw_at
-                    .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
-            );
+            // Winit needs a deadline to dispatch a Wayland clipboard-only wake.
+            if cfg!(target_os = "linux") && self.redraw_at.is_none() {
+                event_loop.set_control_flow(ControlFlow::wait_duration(
+                    std::time::Duration::from_secs(3600),
+                ));
+                return;
+            }
         }
+        event_loop.set_control_flow(
+            self.redraw_at
+                .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
+        );
     }
 
     /// Quitting from the macOS app menu, the Dock, or logout ends the

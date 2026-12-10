@@ -378,35 +378,6 @@ pub struct Negotiated {
     pub frame_bytes: usize,
 }
 
-fn mjpeg_length(data: &[u8]) -> Option<usize> {
-    let mut rest = data.strip_prefix(&[0xff, 0xd8])?;
-    let mut saw_scan = false;
-    loop {
-        if saw_scan {
-            rest = &rest[rest.iter().position(|&b| b == 0xff)?..];
-        }
-        rest = rest.strip_prefix(&[0xff])?;
-        while rest.first() == Some(&0xff) {
-            rest = &rest[1..];
-        }
-        let (&marker, segment) = rest.split_first()?;
-        rest = segment;
-        match marker {
-            0xd9 if saw_scan => return Some(data.len() - rest.len()),
-            0x00 | 0xd0..=0xd7 if saw_scan => continue,
-            0x01 => continue,
-            0xc0..=0xcf | 0xda..=0xfe => {}
-            _ => return None,
-        }
-        let length = usize::from(u16::from_be_bytes(*rest.first_chunk()?));
-        if length < 2 {
-            return None;
-        }
-        rest = rest.get(length..)?;
-        saw_scan |= marker == 0xda;
-    }
-}
-
 pub struct Frames {
     pixel: PixelFormat,
     limit: usize,
@@ -440,17 +411,10 @@ impl Frames {
     }
 
     fn finish(&mut self) {
-        let complete = if self.pixel == PixelFormat::Mjpeg {
-            if let Some(length) = mjpeg_length(&self.data) {
-                self.data.truncate(length);
-                true
-            } else {
-                false
-            }
-        } else {
-            self.data.len() == self.limit
-        };
-        if !self.damaged && complete {
+        if !self.damaged
+            && !self.data.is_empty()
+            && (self.pixel == PixelFormat::Mjpeg || self.data.len() == self.limit)
+        {
             std::mem::swap(&mut self.ready, &mut self.data);
             self.timestamp = self.began;
         }
@@ -802,80 +766,26 @@ mod tests {
     }
 
     #[test]
-    fn mjpeg_requires_soi_scan_and_eoi_in_order() {
-        let mut f = Frames::new(PixelFormat::Mjpeg, 32);
+    fn mjpeg_keeps_the_latest_nonempty_undamaged_payload_at_uvc_boundaries() {
+        let mut f = Frames::new(PixelFormat::Mjpeg, 4);
         let t = Duration::ZERO;
-        f.packet(&[2, 0, 0xff, 0xd8, 0xff], t);
-        f.packet(
-            &[
-                2, 2, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 7, 0xff, 0xd9, 123, 0, 0xff,
-            ],
-            t,
-        );
-        let good = [
-            0xff, 0xd8, 0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 7, 0xff, 0xd9,
-        ];
-        assert_eq!(f.ready, good);
-        for bad in [
-            &[2, 3, 0xff, 0xda, 0xff, 0xd9][..],
-            &[2, 2, 0xff, 0xd8, 0xff, 0xda],
-            &[2, 3, 0xff, 0xd8, 0xff, 0xd9],
-            &[2, 2, 0xff, 0xd8, 0xff, 0xd9, 0xff, 0xda],
-        ] {
-            f.packet(bad, t);
-            assert_eq!(f.ready, good);
-        }
-    }
+        f.packet(&[2, 0, 1], t);
+        f.packet(&[2, 0, 2], t);
+        assert!(f.ready.is_empty());
+        f.packet(&[2, 1, 3], t);
+        assert_eq!(f.ready, [1, 2]);
+        f.packet(&[2, 3, 4], t);
+        assert_eq!(f.ready, [3, 4]);
 
-    #[test]
-    fn mjpeg_skips_a_jpeg_thumbnail_in_an_app_segment() {
-        let image = turbojpeg::Image {
-            pixels: &[128][..],
-            width: 1,
-            height: 1,
-            pitch: 1,
-            format: turbojpeg::PixelFormat::GRAY,
-        };
-        let jpeg = turbojpeg::compress(image, 80, turbojpeg::Subsamp::Gray).unwrap();
-        let mut frame = vec![0xff, 0xd8, 0xff, 0xe1];
-        frame.extend_from_slice(&((jpeg.len() + 2) as u16).to_be_bytes());
-        frame.extend_from_slice(&jpeg);
-        assert_eq!(mjpeg_length(&frame), None);
-
-        frame.extend_from_slice(&jpeg[2..jpeg.len() - 2]);
-        assert_eq!(mjpeg_length(&frame), None);
-        frame.extend_from_slice(&[0xff, 0xd9, 0, 123]);
-        assert_eq!(mjpeg_length(&frame), Some(frame.len() - 2));
-    }
-
-    #[test]
-    fn mjpeg_rejects_malformed_marker_segments() {
-        for segment in [
-            &[0xe1, 0][..],
-            &[0xe1, 0, 1, 0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 0xff, 0xd9],
-            &[0xe1, 0, 40, 0xff, 0xda, 0xff, 0xd9],
-            &[0xe1, 0, 2, 7, 0xff, 0xda, 0xff, 0xd9],
-            &[0xda, 0, 40, 0xff, 0xd9],
-            &[0xda, 0, 4, 0xff, 0xd9],
-            &[0x00, 0xff, 0xda, 0xff, 0xd9],
-        ] {
-            let mut frame = vec![0xff, 0xd8, 0xff];
-            frame.extend_from_slice(segment);
-            assert_eq!(mjpeg_length(&frame), None);
-        }
-    }
-
-    #[test]
-    fn mjpeg_skips_eoi_inside_a_comment_after_scan_data() {
-        let mut frame = vec![
-            0xff, 0xd8, 0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 7, 0xff, 0x00, 0xd9, 0xff, 0xd0, 0xff,
-            0xfe, 0, 4, 0xff, 0xd9,
-        ];
-        assert_eq!(mjpeg_length(&frame), None);
-        frame.extend_from_slice(&[0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 7, 0xff, 0xd9]);
-        let length = frame.len();
-        frame.extend_from_slice(&[0xff, 0xd9]);
-        assert_eq!(mjpeg_length(&frame), Some(length));
+        f.packet(&[2, 0], t);
+        f.packet(&[2, 3], t);
+        f.packet(&[2, 2, 5, 6, 7, 8, 9], t);
+        f.packet(&[2, 1, 5], t);
+        f.lost_packet();
+        f.packet(&[2, 3, 6], t);
+        assert_eq!(f.ready, [3, 4]);
+        f.packet(&[2, 2, 7], t);
+        assert_eq!(f.ready, [7]);
     }
 
     #[test]

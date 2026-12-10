@@ -155,24 +155,7 @@ impl Control {
     }
 
     fn ranges<const N: usize>(self, file: &File, selector: u8) -> io::Result<Vec<[u8; N]>> {
-        let mut count = [0; 2];
-        self.read(file, 2, selector, &mut count)?;
-        let size = usize::from(u16::from_le_bytes(count)) * N;
-        if size == 0 || size > 4094 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Invalid USB audio control range size",
-            ));
-        }
-        let mut data = vec![0; size + 2];
-        self.read(file, 2, selector, &mut data)?;
-        if data[..2] != count {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "USB audio control range changed",
-            ));
-        }
-        Ok(data[2..].as_chunks::<N>().0.to_vec())
+        uac::read_ranges(|data| self.read(file, 2, selector, data))
     }
 }
 

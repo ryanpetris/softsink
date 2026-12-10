@@ -146,8 +146,10 @@ pub enum Event {
     ModeFailed(String, Mode),
     #[cfg(target_os = "linux")]
     Encoded(crate::platform::clipboard::Encoded),
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     Encoded(Vec<u8>),
+    #[cfg(target_os = "windows")]
+    ClipboardCopied,
 }
 
 pub enum Command {
@@ -653,24 +655,61 @@ mod tests {
     }
 
     #[test]
-    fn decode_diagnostic_reports_the_first_error_once_after_sustained_failures() {
-        let mut status = Status::default();
+    fn uvc_mjpeg_reports_sustained_decode_failures_and_the_next_valid_frame_decodes() {
+        let mut jpeg = turbojpeg::compress(
+            turbojpeg::Image {
+                pixels: &[128; 16 * 16 * 3][..],
+                width: 16,
+                height: 16,
+                pitch: 16 * 3,
+                format: turbojpeg::PixelFormat::RGB,
+            },
+            90,
+            turbojpeg::Subsamp::Sub2x2,
+        )
+        .unwrap()
+        .to_vec();
+        let truncated_len = jpeg.len() - 2;
+        jpeg.extend_from_slice(&[0, 123, 0xff]);
+        let mut frames = crate::uvc::Frames::new(PixelFormat::Mjpeg, jpeg.len());
+        let mut decoder = turbojpeg::Decompressor::new().unwrap();
+        let mut bytes = Vec::new();
+        let mut decode = |payload: &[u8], now| {
+            let mut packet = vec![2, 2];
+            packet.extend_from_slice(payload);
+            frames.packet(&packet, now);
+            assert_eq!(frames.ready, payload);
+            decode_jpeg(&mut decoder, &frames.ready, &mut bytes, 16, 16)
+        };
+        assert!(decode(&jpeg, Duration::ZERO).is_ok());
+
+        let mode = mode(PixelFormat::Mjpeg, 16, 16, 1, 30);
+        let mut status = Status {
+            mode: Some(mode),
+            ..Status::default()
+        };
         let mut first_error = None;
-        assert!(!status.decode_failed(&mut first_error, Duration::ZERO, io::Error::other("first")));
-        assert!(!status.decode_failed(
-            &mut first_error,
-            DECODE_OUTAGE / 2,
-            io::Error::other("another"),
-        ));
-        assert_eq!(status.diagnostic, None);
-        assert!(status.decode_failed(&mut first_error, DECODE_OUTAGE, io::Error::other("another")));
-        assert_eq!(status.diagnostic, Some(Diagnostic::CannotDecodeVideo));
-        assert_eq!(first_error.as_ref().unwrap().1.to_string(), "first");
-        assert!(!status.decode_failed(
-            &mut first_error,
-            DECODE_OUTAGE * 2,
-            io::Error::other("another"),
-        ));
+        let failed_at = Duration::from_secs(1);
+        let error = decode(&jpeg[..truncated_len], failed_at).err().unwrap();
+        assert!(error.get_ref().unwrap().is::<turbojpeg::Error>());
+        let first_message = error.to_string();
+        assert!(!status.decode_failed(&mut first_error, failed_at, error));
+        for (elapsed, reports) in [
+            (DECODE_OUTAGE / 2, false),
+            (DECODE_OUTAGE, true),
+            (DECODE_OUTAGE * 2, false),
+        ] {
+            let now = failed_at + elapsed;
+            let error = decode(&[1, 2, 3], now).err().unwrap();
+            assert_eq!(status.decode_failed(&mut first_error, now, error), reports);
+            assert_eq!(
+                status.diagnostic,
+                (elapsed >= DECODE_OUTAGE).then_some(Diagnostic::CannotDecodeVideo)
+            );
+        }
+        assert_eq!(first_error.as_ref().unwrap().1.to_string(), first_message);
+        assert_eq!(status.mode, Some(mode));
+        assert!(decode(&jpeg, failed_at + DECODE_OUTAGE * 3).is_ok());
     }
 
     #[test]

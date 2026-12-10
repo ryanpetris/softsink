@@ -75,12 +75,18 @@ pub fn control(
     index: u16,
     data: &mut [u8],
 ) -> io::Result<usize> {
+    let length = u16::try_from(data.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "USB control transfer is too large",
+        )
+    })?;
     let mut ctl = Control {
         kind,
         request,
         value,
         index,
-        length: data.len() as u16,
+        length,
         timeout: 1000,
         data: data.as_mut_ptr(),
     };

@@ -167,33 +167,3 @@ pub fn decode_jpeg(
         planes: [Some(y), Some(u), Some(v)],
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn truncated_jpeg_keeps_the_decoder_error_and_the_next_frame_decodes() {
-        let jpeg = turbojpeg::compress(
-            turbojpeg::Image {
-                pixels: &[128; 16 * 16 * 3][..],
-                width: 16,
-                height: 16,
-                pitch: 16 * 3,
-                format: turbojpeg::PixelFormat::RGB,
-            },
-            90,
-            Subsamp::Sub2x2,
-        )
-        .unwrap();
-        let mut decoder = Decompressor::new().unwrap();
-        let mut bytes = Vec::new();
-        let truncated = &jpeg[..jpeg.len() - 2];
-        assert!(decoder.read_header(truncated).is_ok());
-        let Err(error) = decode_jpeg(&mut decoder, truncated, &mut bytes, 16, 16) else {
-            panic!("JPEG without its end marker decoded successfully");
-        };
-        assert!(error.get_ref().unwrap().is::<turbojpeg::Error>());
-        assert!(decode_jpeg(&mut decoder, &jpeg, &mut bytes, 16, 16).is_ok());
-    }
-}

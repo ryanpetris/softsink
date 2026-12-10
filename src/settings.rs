@@ -3,11 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::{fs, io};
 
-use serde::de::{DeserializeOwned, value::StrDeserializer};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use toml::de::{DeTable, DeValue, Error};
+use toml::Spanned;
+use toml::de::{DeTable, DeValue, Error, ValueDeserializer};
 
-use crate::capture::{Mode, ModeInterval};
+use crate::capture::Mode;
 use crate::orientation::Orientation;
 use crate::scale::Scale;
 
@@ -88,14 +89,11 @@ impl Settings {
 
     fn parse(data: &str) -> Result<Self, Error> {
         // Parse the document before converting values so a conversion failure stays local.
-        let values = DeTable::parse(data)?;
-        let value = |key| get_value(values.get_ref(), key);
-        let boolean = |key| value(key).and_then(DeValue::as_bool);
+        let mut values = DeTable::parse(data)?.into_inner();
+        let mut value = |key: &str| values.remove(key);
         let defaults = Self::default();
         Ok(Self {
-            preferred_capture_source: value("preferred_capture_source")
-                .and_then(DeValue::as_str)
-                .map(str::to_owned),
+            preferred_capture_source: value("preferred_capture_source").and_then(parse_value),
             capture_mode_by_source: parse_entries(value("capture_mode_by_source"), parse_mode),
             video_orientation_by_source: parse_entries(
                 value("video_orientation_by_source"),
@@ -108,29 +106,35 @@ impl Settings {
                 .and_then(parse_enum)
                 .unwrap_or(defaults.window_layout),
             window_size: value("window_size").and_then(|value| {
-                let [width, height] = value.as_array()?.as_ref() else {
+                let [_, _] = value.get_ref().as_array()?.as_ref() else {
                     return None;
                 };
-                Some([
-                    positive_u32(width.get_ref())?,
-                    positive_u32(height.get_ref())?,
-                ])
+                parse_value(value).filter(|size: &[u32; 2]| !size.contains(&0))
             }),
-            keep_screen_awake: boolean("keep_screen_awake").unwrap_or(defaults.keep_screen_awake),
-            stats_visible: boolean("stats_visible").unwrap_or(defaults.stats_visible),
-            stats_latency_expanded: boolean("stats_latency_expanded")
+            keep_screen_awake: value("keep_screen_awake")
+                .and_then(parse_value)
+                .unwrap_or(defaults.keep_screen_awake),
+            stats_visible: value("stats_visible")
+                .and_then(parse_value)
+                .unwrap_or(defaults.stats_visible),
+            stats_latency_expanded: value("stats_latency_expanded")
+                .and_then(parse_value)
                 .unwrap_or(defaults.stats_latency_expanded),
-            stats_audio_expanded: boolean("stats_audio_expanded")
+            stats_audio_expanded: value("stats_audio_expanded")
+                .and_then(parse_value)
                 .unwrap_or(defaults.stats_audio_expanded),
             audio_software_volume: value("audio_software_volume")
-                .and_then(parse_number)
+                .and_then(parse_value::<f64>)
                 .filter(|volume| (0.0..=1.0).contains(volume))
                 .map_or(defaults.audio_software_volume, |volume| volume as f32),
-            audio_software_muted: boolean("audio_software_muted")
+            audio_software_muted: value("audio_software_muted")
+                .and_then(parse_value)
                 .unwrap_or(defaults.audio_software_muted),
-            audio_software_controls_only: boolean("audio_software_controls_only")
+            audio_software_controls_only: value("audio_software_controls_only")
+                .and_then(parse_value)
                 .unwrap_or(defaults.audio_software_controls_only),
-            audio_mute_playback_on_connect: boolean("audio_mute_playback_on_connect")
+            audio_mute_playback_on_connect: value("audio_mute_playback_on_connect")
+                .and_then(parse_value)
                 .unwrap_or(defaults.audio_mute_playback_on_connect),
         })
     }
@@ -153,71 +157,70 @@ fn describe(data: &str, error: &Error) -> String {
     format!("Line {line}, column {column}: {message}")
 }
 
-fn get_value<'table, 'input>(
-    table: &'table DeTable<'input>,
-    key: &str,
-) -> Option<&'table DeValue<'input>> {
-    table.get(key).map(|value| value.get_ref())
+fn parse_value<T: DeserializeOwned>(value: Spanned<DeValue<'_>>) -> Option<T> {
+    T::deserialize(ValueDeserializer::from(value)).ok()
 }
 
-fn parse_enum<T: DeserializeOwned>(value: &DeValue<'_>) -> Option<T> {
-    T::deserialize(StrDeserializer::<Error>::new(value.as_str()?)).ok()
-}
-
-fn positive_u32(value: &DeValue<'_>) -> Option<u32> {
-    let integer = value.as_integer()?;
-    let number = u32::from_str_radix(integer.as_str(), integer.radix()).ok()?;
-    (number != 0).then_some(number)
-}
-
-fn parse_number(value: &DeValue<'_>) -> Option<f64> {
-    match value {
-        DeValue::Integer(integer) => i64::from_str_radix(integer.as_str(), integer.radix())
-            .ok()
-            .map(|number| number as f64),
-        DeValue::Float(float) => float.as_str().parse().ok(),
-        _ => None,
-    }
+fn parse_enum<T: DeserializeOwned>(value: Spanned<DeValue<'_>>) -> Option<T> {
+    value.get_ref().as_str()?;
+    parse_value(value)
 }
 
 fn parse_entries<T>(
-    value: Option<&DeValue<'_>>,
-    parse: impl Fn(&DeTable<'_>) -> Option<T>,
+    value: Option<Spanned<DeValue<'_>>>,
+    parse: impl Fn(Spanned<DeValue<'_>>) -> Option<T>,
 ) -> BTreeMap<String, T> {
-    let Some(entries) = value.and_then(DeValue::as_table) else {
+    let Some(DeValue::Table(entries)) = value.map(Spanned::into_inner) else {
         return BTreeMap::new();
     };
     entries
-        .iter()
+        .into_iter()
         .filter_map(|(source, entry)| {
-            let parsed = parse(entry.get_ref().as_table()?)?;
-            Some((source.get_ref().to_string(), parsed))
+            parse(entry).map(|entry| (source.into_inner().into_owned(), entry))
         })
         .collect()
 }
 
-fn parse_mode(entry: &DeTable<'_>) -> Option<Mode> {
-    let interval = get_value(entry, "interval")?.as_table()?;
-    Some(Mode {
-        pixel: parse_enum(get_value(entry, "pixel")?)?,
-        width: positive_u32(get_value(entry, "width")?)?,
-        height: positive_u32(get_value(entry, "height")?)?,
-        interval: ModeInterval {
-            numerator: positive_u32(get_value(interval, "numerator")?)?,
-            denominator: positive_u32(get_value(interval, "denominator")?)?,
-        },
-    })
+fn keep_keys(table: &mut DeTable<'_>, keys: &[&str]) {
+    // TOML tries to convert even values that Serde ignores. Drop unknown keys first.
+    let unknown: Vec<_> = table
+        .keys()
+        .map(|key| key.get_ref())
+        .filter(|key| !keys.contains(&key.as_ref()))
+        .cloned()
+        .collect();
+    for key in unknown {
+        table.remove(key.as_ref());
+    }
 }
 
-fn parse_orientation(entry: &DeTable<'_>) -> Option<Orientation> {
-    let defaults = Orientation::default();
-    Some(Orientation {
-        rotation: get_value(entry, "rotation").map_or(Some(defaults.rotation), parse_enum)?,
-        flip_horizontal: get_value(entry, "flip_horizontal")
-            .map_or(Some(defaults.flip_horizontal), DeValue::as_bool)?,
-        flip_vertical: get_value(entry, "flip_vertical")
-            .map_or(Some(defaults.flip_vertical), DeValue::as_bool)?,
-    })
+fn parse_mode(mut value: Spanned<DeValue<'_>>) -> Option<Mode> {
+    let DeValue::Table(entry) = value.get_mut() else {
+        return None;
+    };
+    entry.get("pixel")?.get_ref().as_str()?;
+    let DeValue::Table(interval) = entry.get_mut("interval")?.get_mut() else {
+        return None;
+    };
+    keep_keys(interval, &["numerator", "denominator"]);
+    keep_keys(entry, &["pixel", "width", "height", "interval"]);
+    let mode: Mode = parse_value(value)?;
+    (mode.width != 0
+        && mode.height != 0
+        && mode.interval.numerator != 0
+        && mode.interval.denominator != 0)
+        .then_some(mode)
+}
+
+fn parse_orientation(mut value: Spanned<DeValue<'_>>) -> Option<Orientation> {
+    let DeValue::Table(entry) = value.get_mut() else {
+        return None;
+    };
+    if let Some(rotation) = entry.get("rotation") {
+        rotation.get_ref().as_str()?;
+    }
+    keep_keys(entry, &["rotation", "flip_horizontal", "flip_vertical"]);
+    parse_value(value)
 }
 
 pub fn save_changes(path: Option<PathBuf>, changes: Receiver<Settings>) {
@@ -346,17 +349,19 @@ mod tests {
 
             [capture_mode_by_source]
             'Broken entry' = 8
+            'Wrong pixel shape' = { pixel = { mjpeg = {} }, width = 640, height = 480, interval = { numerator = 1, denominator = 30 } }
             'Wrong interval shape' = { pixel = 'mjpeg', width = 640, height = 480, interval = [1, 30] }
             'Zero interval' = { pixel = 'mjpeg', width = 640, height = 480, interval = { numerator = 1, denominator = 0 } }
             'Zero width' = { pixel = 'mjpeg', width = 0, height = 480, interval = { numerator = 1, denominator = 30 } }
             'Overflowing width' = { pixel = 'mjpeg', width = 4294967296, height = 480, interval = { numerator = 1, denominator = 30 } }
-            'Valid mode' = { pixel = 'yuyv', width = 640, height = 480, interval = { numerator = 1, denominator = 30, unknown = 1e400 } }
+            'Valid mode' = { pixel = 'yuyv', width = 640, height = 480, interval = { numerator = 1, denominator = 30, unknown = 1e400 }, unknown = [1e400] }
 
             [video_orientation_by_source]
             'Broken entry' = ['90', false, false]
             'Wrong rotation' = { rotation = 90 }
+            'Wrong rotation shape' = { rotation = { 90 = {} } }
             'Wrong flip' = { flip_vertical = 1 }
-            'Valid orientation' = { rotation = '90', flip_vertical = true, unknown = true }
+            'Valid orientation' = { rotation = '90', flip_vertical = true, unknown = 1e400 }
         ";
         let settings = Settings::parse(data).unwrap();
         assert_eq!(settings.preferred_capture_source, None);

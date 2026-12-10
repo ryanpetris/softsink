@@ -82,7 +82,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn encode_png(self, stop: &AtomicBool) -> Result<Vec<u8>, Box<dyn Error>> {
+    pub fn read_rgba(self, stop: &AtomicBool) -> Result<Vec<u8>, Box<dyn Error>> {
         let slice = self.buffer.slice(..);
         let (mapped, map_result) = mpsc::channel();
         slice.map_async(MapMode::Read, move |result| {
@@ -111,8 +111,15 @@ impl Snapshot {
                 pixel.swap(0, 2);
             }
         }
+        Ok(bytes)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn encode_png(self, stop: &AtomicBool) -> Result<Vec<u8>, Box<dyn Error>> {
+        let (width, height) = (self.width, self.height);
+        let bytes = self.read_rgba(stop)?;
         let mut png = Vec::new();
-        let mut encoder = png::Encoder::new(&mut png, self.width, self.height);
+        let mut encoder = png::Encoder::new(&mut png, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fastest);

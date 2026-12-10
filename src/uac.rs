@@ -10,6 +10,29 @@ pub enum Version {
     Two,
 }
 
+pub fn read_ranges<const N: usize>(
+    mut read: impl FnMut(&mut [u8]) -> io::Result<()>,
+) -> io::Result<Vec<[u8; N]>> {
+    let mut count = [0; 2];
+    read(&mut count)?;
+    let size = count.len() + usize::from(u16::from_le_bytes(count)) * N;
+    if size == count.len() || size > usize::from(u16::MAX) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "Invalid USB audio control range size",
+        ));
+    }
+    let mut data = vec![0; size];
+    read(&mut data)?;
+    if data[..count.len()] != count {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "USB audio control range changed",
+        ));
+    }
+    Ok(data[count.len()..].as_chunks::<N>().0.to_vec())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RateRange {
     pub min: u32,
@@ -1019,6 +1042,26 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    #[test]
+    fn control_ranges_include_the_count_in_the_usb_length_limit() {
+        for count in [0u16, 5461, 5462] {
+            let mut lengths = Vec::new();
+            let result = read_ranges::<12>(|data| {
+                lengths.push(data.len());
+                data[..2].copy_from_slice(&count.to_le_bytes());
+                data[2..].fill(42);
+                Ok(())
+            });
+            if count == 5461 {
+                assert_eq!(lengths, [2, 65_534]);
+                assert_eq!(result.unwrap(), vec![[42; 12]; usize::from(count)]);
+            } else {
+                assert_eq!(lengths, [2]);
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+            }
+        }
+    }
 
     struct Claim<'a>(u8, &'a RefCell<BTreeSet<u8>>);
 
