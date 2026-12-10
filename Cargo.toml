@@ -3,7 +3,6 @@ name = "softsink"
 version = "0.0.0"
 edition = "2024"
 license = "MIT"
-homepage = "https://github.com/ryanpetris/softsink"
 repository = "https://github.com/ryanpetris/softsink"
 
 [dependencies]
