@@ -673,11 +673,6 @@ impl InputLevel {
         })
     }
 
-    fn on_path(&self, file: &File, control: Control) -> bool {
-        let [unit, _] = control.index.to_be_bytes();
-        self.features(file).any(|feature| feature.unit == unit)
-    }
-
     fn volumes(&self, file: &File) -> Option<Rc<VolumeChannels>> {
         self.features(file).find_map(|feature| {
             self.volumes
@@ -723,9 +718,7 @@ impl InputLevel {
         let scaled = channels.balance.scale(&levels, target);
         let mut loudest = Some(0.0_f32);
         for (volume, slider) in channels.volumes.iter().zip(scaled) {
-            let applied = volume.set(&interfaces.file, slider, || {
-                self.on_path(&interfaces.file, volume.control) && active()
-            });
+            let applied = volume.set(&interfaces.file, slider, &active);
             loudest = loudest.zip(applied).map(|(a, b)| a.max(b));
         }
         loudest
@@ -736,7 +729,7 @@ impl InputLevel {
             && let Some(mutes) = self.mutes(&interfaces.file)
         {
             for control in mutes {
-                if !self.on_path(&interfaces.file, control) || !active() {
+                if !active() {
                     break;
                 }
                 let _ = control.set(&interfaces.file, MUTE, [u8::from(muted)]);

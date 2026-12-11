@@ -89,7 +89,6 @@ pub struct InputLevel {
     _listener: pw::device::DeviceListener,
     device: pw::device::Device,
     route: Rc<RefCell<Option<Route>>>,
-    route_pending: Cell<bool>,
     balance: Balance,
     core: pw::core::CoreRc,
     _context: pw::context::ContextRc,
@@ -99,16 +98,10 @@ pub struct InputLevel {
 impl InputLevel {
     /// Refreshes the input route and reports whether PipeWire returns it.
     fn update(&self) -> bool {
-        // Drain a timed-out enumeration before its replies can fill the new cache.
-        if self.route_pending.get() && round_trip(&self.mainloop, &self.core).is_err() {
-            return false;
-        }
         self.route.borrow_mut().take();
         self.device
             .enum_params(0, Some(ParamType::Route), 0, u32::MAX);
-        let done = round_trip(&self.mainloop, &self.core).is_ok();
-        self.route_pending.set(!done);
-        done && self.route.borrow().is_some()
+        round_trip(&self.mainloop, &self.core).is_ok() && self.route.borrow().is_some()
     }
 
     /// The level PipeWire last reported.
@@ -397,7 +390,6 @@ fn open_input(video: PathBuf) -> InputResult {
                         _listener: listener,
                         device,
                         route,
-                        route_pending: Cell::new(false),
                         balance: Balance::default(),
                         core,
                         _context: context,

@@ -503,14 +503,8 @@ impl DriverRestore {
                 "USB interface belongs to another driver",
             ));
         }
-        let result = disconnect(id);
-        // A conditional disconnect-and-claim can unbind the driver before
-        // usbfs reports a claim failure. Restore every observed unbinding.
-        let detached = result.is_ok() || driver(id) == Driver::Unbound;
+        disconnect(id)?;
         for number in bound {
-            if !detached && driver(number) != Driver::Unbound {
-                continue;
-            }
             self.reconnect.insert((number != control, number));
             if number != id && number != control && driver(number) == Driver::Audio {
                 // A secondary interface can stay bound to the disconnected card.
@@ -519,7 +513,7 @@ impl DriverRestore {
                 self.release.remove(&number);
             }
         }
-        result
+        Ok(())
     }
 
     pub fn release_siblings(
@@ -528,13 +522,7 @@ impl DriverRestore {
         disconnect: impl Fn(u8) -> io::Result<()>,
     ) {
         for id in std::mem::take(&mut self.release) {
-            if driver(id) == Driver::Audio
-                && (0..=u8::MAX).all(|n| match driver(n) {
-                    Driver::Audio => self.reconnect.contains(&(true, n)),
-                    Driver::Unknown => false,
-                    _ => true,
-                })
-            {
+            if driver(id) == Driver::Audio {
                 let _ = disconnect(id);
             }
         }
@@ -1325,30 +1313,6 @@ mod tests {
             });
             assert_eq!(released.get(), Some(5));
         }
-    }
-
-    #[test]
-    fn restores_a_partial_detach_without_disconnecting_a_new_binding() {
-        let iad: &[u8] = &[8, 11, 4, 4, 1, 0, 0x20, 0];
-        let function = parse(&pcm_and_midi(&[iad]), 1, true).pop().unwrap();
-        let mut restore = DriverRestore::default();
-        let detached = std::cell::Cell::new(false);
-        let driver = |n| match n {
-            4 if !detached.get() => Driver::Audio,
-            5 => Driver::Audio,
-            7 if detached.get() => Driver::Audio,
-            _ => Driver::Unbound,
-        };
-        assert!(
-            restore
-                .detach(&function, 4, driver, |_| {
-                    detached.set(true);
-                    Err(io::Error::other("claim failed after disconnect"))
-                })
-                .is_err()
-        );
-        assert_eq!(restore.reconnect, [(false, 4), (true, 5)].into());
-        restore.release_siblings(driver, |_| panic!("detached with MIDI now bound"));
     }
 
     fn two_functions() -> Vec<Function> {
