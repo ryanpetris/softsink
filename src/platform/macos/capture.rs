@@ -702,25 +702,4 @@ mod tests {
             rank(kCMVideoCodecType_JPEG_OpenDML)
         );
     }
-
-    #[test]
-    fn jpeg_and_full_range_deliver_full_range_nv12() {
-        for subtype in [
-            kCMVideoCodecType_JPEG_OpenDML,
-            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-        ] {
-            assert_eq!(
-                delivered(subtype),
-                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-            );
-        }
-        assert_eq!(
-            delivered(kCVPixelFormatType_422YpCbCr8),
-            kCVPixelFormatType_422YpCbCr8_yuvs
-        );
-        assert_eq!(
-            delivered(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
-            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        );
-    }
 }

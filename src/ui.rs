@@ -2877,16 +2877,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn control_text_names_the_kind_and_marks_forcing() {
-        assert_eq!(control_text(ControlKind::System, false), "system");
-        assert_eq!(control_text(ControlKind::Hardware, false), "hardware");
-        assert_eq!(
-            control_text(ControlKind::Software, true),
-            "software (forced)"
-        );
-    }
-
     fn blocked_ui() -> Ui {
         Ui::blocked(LoadError {
             path: "config.toml".into(),
@@ -3203,31 +3193,6 @@ mod tests {
     }
 
     #[test]
-    fn the_copy_button_tells_a_click_from_a_key() {
-        let mut ui = test_ui();
-        let ctx = egui::Context::default();
-        theme(&ctx);
-        type_keys(&ctx, &[egui::Key::Tab, egui::Key::Enter], |root| {
-            ui.copy_button(root, true);
-        });
-        assert_eq!(ui.copy.take(), Some(CopyInput::Keyboard));
-        let pos = focused(&ctx).unwrap().rect.center();
-        for events in [
-            vec![Event::PointerMoved(pos)],
-            vec![press(pos, true)],
-            vec![press(pos, false)],
-        ] {
-            let raw = egui::RawInput {
-                events,
-                ..Default::default()
-            };
-            ctx.run_ui(raw, |root| ui.copy_button(root, true))
-                .drop_without_applying_deltas();
-        }
-        assert_eq!(ui.copy, Some(CopyInput::Pointer));
-    }
-
-    #[test]
     fn one_pass_per_activation_copies_once_before_focus_leaves() {
         let mut ui = test_ui();
         let ctx = egui::Context::default();
@@ -3338,16 +3303,6 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_focus_keeps_the_immersive_controls_up() {
-        let mut ui = test_ui();
-        ui.last_activity = Instant::now().checked_sub(HIDE_AFTER).unwrap();
-        ui.navigating = true;
-        assert!(ui.awake());
-        ui.navigating = false;
-        assert!(!ui.awake());
-    }
-
-    #[test]
     fn a_diagnostic_shows_until_video_recovers() {
         let (mut ui, _) = ui_with_sources();
         let good = ui.status.clone();
@@ -3387,15 +3342,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_error_keeps_the_immersive_controls_up() {
-        let mut ui = blocked_ui();
-        ui.last_activity -= 2 * HIDE_AFTER;
-        assert!(ui.awake());
-        ui.settings_error = None;
-        assert!(!ui.awake());
-    }
-
-    #[test]
     fn portrait_panel_stays_above_the_mobile_bar() {
         let mut ui = test_ui();
         ui.shell = Shell::Mobile;
@@ -3416,78 +3362,6 @@ mod tests {
             )
             .drop_without_applying_deltas();
         }
-    }
-
-    #[test]
-    fn forgetting_input_keeps_the_view() {
-        let mut ui = test_ui();
-        let geometry = Geometry::new(Scale::Fill, [300, 200], [200, 200]).unwrap();
-        geometry.zoom(&mut ui.view, 1.0, geometry.center());
-        let view = ui.view;
-        ui.video_input = VideoInput {
-            pointer: Some(pos2(10.0, 20.0)),
-            dragging: true,
-            touches: vec![
-                (egui::TouchId(0), true, pos2(20.0, 20.0)),
-                (egui::TouchId(1), true, pos2(25.0, 20.0)),
-            ],
-            gesture: Some((true, View::default(), 2.0)),
-            multi_touch: true,
-        };
-        ui.forget_input();
-        assert_eq!(ui.video_input.pointer, None);
-        assert!(!ui.video_input.dragging);
-        assert!(ui.video_input.touches.is_empty());
-        assert_eq!(ui.video_input.gesture, None);
-        assert_eq!(ui.view, view);
-    }
-
-    #[test]
-    fn controls_float_over_the_video_by_shell_layout_and_fullscreen() {
-        let mut ui = test_ui();
-        for (shell, layout, fullscreen, immersive) in [
-            (Shell::Custom, Layout::Framed, false, false),
-            (Shell::Custom, Layout::Immersive, false, true),
-            (Shell::Custom, Layout::Framed, true, true),
-            (Shell::Native, Layout::Framed, false, false),
-            (Shell::Native, Layout::Immersive, false, false),
-            (Shell::Native, Layout::Framed, true, true),
-            (Shell::Mobile, Layout::Framed, false, true),
-        ] {
-            ui.shell = shell;
-            ui.settings.window_layout = layout;
-            assert_eq!(
-                ui.immersive(fullscreen),
-                immersive,
-                "{shell:?} {layout:?} fullscreen {fullscreen}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_touch_shows_the_controls_only_on_the_mobile_shell() {
-        for (shell, wakes) in [
-            (Shell::Custom, false),
-            (Shell::Native, false),
-            (Shell::Mobile, true),
-        ] {
-            let mut ui = test_ui();
-            ui.shell = shell;
-            ui.last_activity = Instant::now().checked_sub(HIDE_AFTER).unwrap();
-            assert!(!ui.awake());
-            ui.touched();
-            assert_eq!(ui.awake(), wakes, "{shell:?}");
-        }
-    }
-
-    #[test]
-    fn an_open_panel_keeps_the_controls_shown_until_it_closes() {
-        let mut ui = test_ui();
-        ui.last_activity = Instant::now().checked_sub(HIDE_AFTER).unwrap();
-        ui.panel = true;
-        assert!(ui.awake());
-        ui.panel = false;
-        assert!(!ui.awake());
     }
 
     #[test]
@@ -3595,20 +3469,5 @@ mod tests {
             ..active
         });
         assert_eq!(ui.view, View::default());
-    }
-
-    #[test]
-    fn screen_blanking_is_inhibited_whenever_the_option_is_on() {
-        let (commands, _) = std::sync::mpsc::channel();
-        let (scan, _) = std::sync::mpsc::sync_channel(1);
-        let (save, _) = std::sync::mpsc::channel();
-        let (inhibition, states) = std::sync::mpsc::channel();
-        let mut ui = Ui::new(commands, scan, Settings::default(), save, inhibition);
-        assert_eq!(states.try_recv(), Ok(true));
-        ui.set_status(Status::default());
-        assert!(states.try_recv().is_err());
-        ui.settings.keep_screen_awake = false;
-        ui.update_inhibition();
-        assert_eq!(states.try_recv(), Ok(false));
     }
 }

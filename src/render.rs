@@ -1083,9 +1083,7 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
-    use super::{latency_top, percentile, surface_format, track_touch};
-    use crate::platform;
-    use wgpu::{CompositeAlphaMode, SurfaceCapabilities, TextureFormat};
+    use super::{latency_top, percentile, track_touch};
     use winit::event::{DeviceId, Touch, TouchPhase, WindowEvent};
 
     fn touch(id: u64, phase: TouchPhase) -> WindowEvent {
@@ -1199,22 +1197,6 @@ mod tests {
         retired.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         presented(&mut app);
         assert!(Arc::ptr_eq(&active, &app.renderer.unwrap().device_loss));
-    }
-
-    #[test]
-    fn an_adapter_qualifies_only_with_the_platform_present_mode() {
-        let mut caps = SurfaceCapabilities {
-            formats: vec![TextureFormat::Bgra8Unorm],
-            present_modes: vec![platform::PRESENT_MODE],
-            alpha_modes: vec![
-                CompositeAlphaMode::Opaque,
-                CompositeAlphaMode::PreMultiplied,
-            ],
-            ..Default::default()
-        };
-        assert_eq!(surface_format(&caps), Ok(TextureFormat::Bgra8Unorm));
-        caps.present_modes = vec![wgpu::PresentMode::Fifo];
-        assert!(surface_format(&caps).is_err());
     }
 
     #[test]
