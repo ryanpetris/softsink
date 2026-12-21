@@ -188,7 +188,7 @@ impl ApplicationHandler<Event> for App {
                 // A smaller window leaves the side panel too little room.
                 .with_min_inner_size(LogicalSize::new(640, 360));
             if let Startup::Running(session) = &self.startup
-                && let Some([width, height]) = session.ui.settings.window_size
+                && let Some([width, height]) = session.ui.settings.window_size()
             {
                 attributes = attributes.with_inner_size(LogicalSize::new(width, height));
             }
@@ -318,7 +318,7 @@ impl ApplicationHandler<Event> for App {
                 if select_audio {
                     session.audio.select(
                         status.device.as_ref(),
-                        ui.settings.audio_mute_playback_on_connect,
+                        ui.settings.audio_mute_playback_on_connect(),
                     );
                 }
                 if status.mode.is_none()
@@ -623,9 +623,9 @@ impl Session {
         proxy: EventLoopProxy<Event>,
     ) -> Result<Self, Box<dyn Error>> {
         let audio = audio::Audio::new(
-            settings.audio_software_volume,
-            settings.audio_software_muted,
-            settings.audio_software_controls_only,
+            settings.audio_software_volume(),
+            settings.audio_software_muted(),
+            settings.audio_software_controls_only(),
         )?;
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let (commands, receiver) = mpsc::channel();
@@ -650,8 +650,8 @@ impl Session {
             }
         };
         let capture_inbox = Arc::clone(&inbox);
-        let source = settings.preferred_capture_source.clone();
-        let modes = settings.capture_mode_by_source.clone();
+        let source = settings.preferred_capture_source().map(str::to_owned);
+        let modes = settings.capture_modes().clone();
         let capture = std::thread::Builder::new()
             .name("capture".into())
             .spawn(move || capture::run(capture_inbox, proxy, receiver, source, modes))?;
@@ -848,7 +848,7 @@ mod tests {
         assert_eq!(*settings, Settings::default());
         assert_eq!(fs::read(&path).unwrap(), malformed);
 
-        settings.window_size = Some([800, 600]);
+        settings.set_window_size([800, 600]);
         let (save, changes) = mpsc::channel();
         save.send(settings.clone()).unwrap();
         drop(save);

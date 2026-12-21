@@ -20,44 +20,36 @@ pub enum Layout {
     Immersive,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Settings {
-    pub preferred_capture_source: Option<String>,
-    pub capture_mode_by_source: BTreeMap<String, Mode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preferred_capture_source: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub video_orientation_by_source: BTreeMap<String, Orientation>,
-    pub video_scale_mode: Scale,
-    pub window_layout: Layout,
-    pub window_size: Option<[u32; 2]>,
-    pub keep_screen_awake: bool,
-    pub stats_visible: bool,
-    pub stats_latency_expanded: bool,
-    pub stats_audio_expanded: bool,
-    pub audio_software_volume: f32,
-    pub audio_software_muted: bool,
-    pub audio_software_controls_only: bool,
-    pub audio_mute_playback_on_connect: bool,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            preferred_capture_source: None,
-            capture_mode_by_source: BTreeMap::new(),
-            video_orientation_by_source: BTreeMap::new(),
-            video_scale_mode: Scale::default(),
-            window_layout: Layout::default(),
-            window_size: None,
-            keep_screen_awake: true,
-            stats_visible: false,
-            stats_latency_expanded: false,
-            stats_audio_expanded: false,
-            audio_software_volume: 1.0,
-            audio_software_muted: false,
-            audio_software_controls_only: false,
-            audio_mute_playback_on_connect: true,
-        }
-    }
+    capture_mode_by_source: BTreeMap<String, Mode>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    video_orientation_by_source: BTreeMap<String, Orientation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    video_scale_mode: Option<Scale>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window_layout: Option<Layout>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window_size: Option<[u32; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keep_screen_awake: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats_visible: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats_latency_expanded: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats_audio_expanded: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_software_volume: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_software_muted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_software_controls_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_mute_playback_on_connect: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -67,6 +59,129 @@ pub struct LoadError {
 }
 
 impl Settings {
+    pub fn video_scale_mode(&self) -> Scale {
+        self.video_scale_mode.unwrap_or_default()
+    }
+
+    pub fn set_video_scale_mode(&mut self, video_scale_mode: Scale) {
+        self.video_scale_mode = Some(video_scale_mode);
+    }
+
+    pub fn window_layout(&self) -> Layout {
+        self.window_layout.unwrap_or_default()
+    }
+
+    pub fn set_window_layout(&mut self, window_layout: Layout) {
+        self.window_layout = Some(window_layout);
+    }
+
+    pub fn keep_screen_awake(&self) -> bool {
+        self.keep_screen_awake.unwrap_or(true)
+    }
+
+    pub fn set_keep_screen_awake(&mut self, keep_screen_awake: bool) {
+        self.keep_screen_awake = Some(keep_screen_awake);
+    }
+
+    pub fn stats_visible(&self) -> bool {
+        self.stats_visible.unwrap_or_default()
+    }
+
+    pub fn set_stats_visible(&mut self, stats_visible: bool) {
+        self.stats_visible = Some(stats_visible);
+    }
+
+    pub fn stats_latency_expanded(&self) -> bool {
+        self.stats_latency_expanded.unwrap_or_default()
+    }
+
+    pub fn set_stats_latency_expanded(&mut self, stats_latency_expanded: bool) {
+        self.stats_latency_expanded = Some(stats_latency_expanded);
+    }
+
+    pub fn stats_audio_expanded(&self) -> bool {
+        self.stats_audio_expanded.unwrap_or_default()
+    }
+
+    pub fn set_stats_audio_expanded(&mut self, stats_audio_expanded: bool) {
+        self.stats_audio_expanded = Some(stats_audio_expanded);
+    }
+
+    pub fn audio_software_volume(&self) -> f32 {
+        self.audio_software_volume.unwrap_or(1.0)
+    }
+
+    pub fn set_audio_software_volume(&mut self, audio_software_volume: f32) {
+        self.audio_software_volume = Some(audio_software_volume);
+    }
+
+    pub fn audio_software_muted(&self) -> bool {
+        self.audio_software_muted.unwrap_or_default()
+    }
+
+    pub fn set_audio_software_muted(&mut self, audio_software_muted: bool) {
+        self.audio_software_muted = Some(audio_software_muted);
+    }
+
+    pub fn audio_software_controls_only(&self) -> bool {
+        self.audio_software_controls_only.unwrap_or_default()
+    }
+
+    pub fn set_audio_software_controls_only(&mut self, audio_software_controls_only: bool) {
+        self.audio_software_controls_only = Some(audio_software_controls_only);
+    }
+
+    pub fn audio_mute_playback_on_connect(&self) -> bool {
+        self.audio_mute_playback_on_connect.unwrap_or(true)
+    }
+
+    pub fn set_audio_mute_playback_on_connect(&mut self, audio_mute_playback_on_connect: bool) {
+        self.audio_mute_playback_on_connect = Some(audio_mute_playback_on_connect);
+    }
+
+    pub fn window_size(&self) -> Option<[u32; 2]> {
+        self.window_size
+    }
+
+    pub fn set_window_size(&mut self, size: [u32; 2]) {
+        self.window_size = Some(size);
+    }
+
+    pub fn preferred_capture_source(&self) -> Option<&str> {
+        self.preferred_capture_source.as_deref()
+    }
+
+    pub fn set_preferred_capture_source(&mut self, source: String) {
+        self.preferred_capture_source = Some(source);
+    }
+
+    pub fn capture_modes(&self) -> &BTreeMap<String, Mode> {
+        &self.capture_mode_by_source
+    }
+
+    pub fn set_capture_mode(&mut self, source: String, mode: Mode) {
+        self.capture_mode_by_source.insert(source, mode);
+    }
+
+    pub fn forget_mode(&mut self, source: &str, mode: Mode) -> bool {
+        if self.capture_mode_by_source.get(source) != Some(&mode) {
+            return false;
+        }
+        self.capture_mode_by_source.remove(source);
+        true
+    }
+
+    pub fn orientation(&self, source: &str) -> Orientation {
+        self.video_orientation_by_source
+            .get(source)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn set_orientation(&mut self, source: String, orientation: Orientation) {
+        self.video_orientation_by_source.insert(source, orientation);
+    }
+
     pub fn load(path: Option<&Path>) -> Result<Self, LoadError> {
         let Some(path) = path else {
             return Ok(Self::default());
@@ -91,7 +206,6 @@ impl Settings {
         // Parse the document before converting values so a conversion failure stays local.
         let mut values = DeTable::parse(data)?.into_inner();
         let mut value = |key: &str| values.remove(key);
-        let defaults = Self::default();
         Ok(Self {
             preferred_capture_source: value("preferred_capture_source").and_then(parse_value),
             capture_mode_by_source: parse_entries(value("capture_mode_by_source"), parse_mode),
@@ -99,43 +213,27 @@ impl Settings {
                 value("video_orientation_by_source"),
                 parse_orientation,
             ),
-            video_scale_mode: value("video_scale_mode")
-                .and_then(parse_enum)
-                .unwrap_or(defaults.video_scale_mode),
-            window_layout: value("window_layout")
-                .and_then(parse_enum)
-                .unwrap_or(defaults.window_layout),
+            video_scale_mode: value("video_scale_mode").and_then(parse_enum),
+            window_layout: value("window_layout").and_then(parse_enum),
             window_size: value("window_size").and_then(|value| {
                 let [_, _] = value.get_ref().as_array()?.as_ref() else {
                     return None;
                 };
                 parse_value(value).filter(|size: &[u32; 2]| !size.contains(&0))
             }),
-            keep_screen_awake: value("keep_screen_awake")
-                .and_then(parse_value)
-                .unwrap_or(defaults.keep_screen_awake),
-            stats_visible: value("stats_visible")
-                .and_then(parse_value)
-                .unwrap_or(defaults.stats_visible),
-            stats_latency_expanded: value("stats_latency_expanded")
-                .and_then(parse_value)
-                .unwrap_or(defaults.stats_latency_expanded),
-            stats_audio_expanded: value("stats_audio_expanded")
-                .and_then(parse_value)
-                .unwrap_or(defaults.stats_audio_expanded),
+            keep_screen_awake: value("keep_screen_awake").and_then(parse_value),
+            stats_visible: value("stats_visible").and_then(parse_value),
+            stats_latency_expanded: value("stats_latency_expanded").and_then(parse_value),
+            stats_audio_expanded: value("stats_audio_expanded").and_then(parse_value),
             audio_software_volume: value("audio_software_volume")
                 .and_then(parse_value::<f64>)
                 .filter(|volume| (0.0..=1.0).contains(volume))
-                .map_or(defaults.audio_software_volume, |volume| volume as f32),
-            audio_software_muted: value("audio_software_muted")
-                .and_then(parse_value)
-                .unwrap_or(defaults.audio_software_muted),
+                .map(|volume| volume as f32),
+            audio_software_muted: value("audio_software_muted").and_then(parse_value),
             audio_software_controls_only: value("audio_software_controls_only")
-                .and_then(parse_value)
-                .unwrap_or(defaults.audio_software_controls_only),
+                .and_then(parse_value),
             audio_mute_playback_on_connect: value("audio_mute_playback_on_connect")
-                .and_then(parse_value)
-                .unwrap_or(defaults.audio_mute_playback_on_connect),
+                .and_then(parse_value),
         })
     }
 }
@@ -252,6 +350,29 @@ mod tests {
     use toml::Table;
 
     #[test]
+    fn saves_explicit_defaults_and_omits_untouched_preferences() {
+        let mut settings = Settings::parse("").unwrap();
+        assert_eq!(settings.audio_software_volume(), 1.0);
+        assert!(settings.keep_screen_awake());
+        assert!(toml::to_string_pretty(&settings).unwrap().is_empty());
+
+        settings.set_audio_software_volume(0.9);
+        settings.set_audio_software_volume(1.0);
+        let mut orientation = settings.orientation("camera");
+        orientation.set_flip_vertical(true);
+        orientation.set_flip_vertical(false);
+        settings.set_orientation("camera".into(), orientation);
+
+        let saved = toml::to_string_pretty(&settings).unwrap();
+        let expected = "audio_software_volume = 1.0\n[video_orientation_by_source.camera]\nflip_vertical = false";
+        assert_eq!(
+            toml::from_str::<Table>(&saved).unwrap(),
+            toml::from_str::<Table>(expected).unwrap()
+        );
+        assert_eq!(Settings::parse(&saved).unwrap(), settings);
+    }
+
+    #[test]
     fn descriptive_keys_round_trip_with_the_existing_nested_schema() {
         let data = "
             preferred_capture_source = 'Capture A'
@@ -281,14 +402,10 @@ mod tests {
         let settings = Settings::parse(data).unwrap();
         let interval = settings.capture_mode_by_source["Capture A"].interval;
         assert_eq!((interval.numerator, interval.denominator), (1001, 60000));
-        assert_eq!(
-            settings.video_orientation_by_source["Capture B"],
-            Orientation {
-                rotation: Rotation::Deg270,
-                flip_horizontal: true,
-                flip_vertical: false,
-            }
-        );
+        let orientation = settings.orientation("Capture B");
+        assert_eq!(orientation.rotation(), Rotation::Deg270);
+        assert!(orientation.flip_horizontal());
+        assert!(!orientation.flip_vertical());
         let saved = toml::to_string_pretty(&settings).unwrap();
         assert_eq!(Settings::parse(&saved).unwrap(), settings);
         assert_eq!(
@@ -320,8 +437,7 @@ mod tests {
         .unwrap();
         assert_eq!(settings, Settings::default());
         let saved = toml::to_string_pretty(&settings).unwrap();
-        assert!(!saved.contains("video_orientation_by_source"));
-        assert!(saved.contains("audio_mute_playback_on_connect = true"));
+        assert!(saved.is_empty());
     }
 
     #[test]
@@ -365,13 +481,13 @@ mod tests {
         ";
         let settings = Settings::parse(data).unwrap();
         assert_eq!(settings.preferred_capture_source, None);
-        assert_eq!(settings.video_scale_mode, Scale::Native);
-        assert_eq!(settings.window_layout, Layout::Framed);
+        assert_eq!(settings.video_scale_mode(), Scale::Native);
+        assert_eq!(settings.window_layout(), Layout::Framed);
         assert_eq!(settings.window_size, None);
-        assert!(!settings.keep_screen_awake);
-        assert!(!settings.stats_visible);
-        assert!(settings.stats_audio_expanded);
-        assert_eq!(settings.audio_software_volume, 1.0);
+        assert!(!settings.keep_screen_awake());
+        assert!(!settings.stats_visible());
+        assert!(settings.stats_audio_expanded());
+        assert_eq!(settings.audio_software_volume(), 1.0);
         assert_eq!(
             settings.capture_mode_by_source.keys().collect::<Vec<_>>(),
             ["Valid mode"]
@@ -383,7 +499,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["Valid orientation"]
         );
-        assert!(settings.video_orientation_by_source["Valid orientation"].flip_vertical);
+        assert!(settings.video_orientation_by_source["Valid orientation"].flip_vertical());
         let saved = toml::to_string_pretty(&settings).unwrap();
         assert!(!saved.contains("unknown"));
         assert_eq!(Settings::parse(&saved).unwrap(), settings);
@@ -400,13 +516,13 @@ mod tests {
             'Capture A' = { flip_vertical = true, unknown = { '$__toml_private_datetime' = 0 } }
         ";
         let settings = Settings::parse(data).unwrap();
-        assert!(settings.stats_visible);
+        assert!(settings.stats_visible());
         assert_eq!(settings.video_orientation_by_source.len(), 2);
         assert_eq!(
-            settings.video_orientation_by_source["$__toml_private_datetime"].rotation,
+            settings.video_orientation_by_source["$__toml_private_datetime"].rotation(),
             Rotation::Deg90
         );
-        assert!(settings.video_orientation_by_source["Capture A"].flip_vertical);
+        assert!(settings.video_orientation_by_source["Capture A"].flip_vertical());
     }
 
     #[test]
@@ -436,7 +552,7 @@ mod tests {
             ("'0.5'", 1.0),
         ] {
             let settings = Settings::parse(&format!("audio_software_volume = {value}")).unwrap();
-            assert_eq!(settings.audio_software_volume, expected);
+            assert_eq!(settings.audio_software_volume(), expected);
         }
     }
 }

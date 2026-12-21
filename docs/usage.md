@@ -181,7 +181,7 @@ On desktop, global shortcuts continue to work even while a control has keyboard 
 
 ## Configuration File
 
-Softsink saves your preferences automatically—you never need to edit the configuration file manually. If you want to back up, copy, or inspect your settings, `config.toml` is stored at:
+Softsink saves your preferences automatically. It keeps values you set in the app or in `config.toml`, even when you change a setting back to its default. Missing settings use the defaults listed below. The file location depends on your platform.
 
 - **Linux**: `$XDG_CONFIG_HOME/softsink/config.toml` (when `XDG_CONFIG_HOME` is an absolute path), otherwise `~/.config/softsink/config.toml`
 - **Windows**: `%APPDATA%\Softsink\config.toml`

@@ -283,12 +283,11 @@ impl Ui {
 
     /// Inhibits screen blanking for as long as the option is on.
     fn update_inhibition(&self) {
-        let _ = self.inhibition.send(self.settings.keep_screen_awake);
+        let _ = self.inhibition.send(self.settings.keep_screen_awake());
     }
 
     pub fn forget_mode(&mut self, source: &str, mode: Mode) {
-        if self.settings.capture_mode_by_source.get(source) == Some(&mode) {
-            self.settings.capture_mode_by_source.remove(source);
+        if self.settings.forget_mode(source, mode) {
             self.save_settings();
         }
     }
@@ -297,8 +296,7 @@ impl Ui {
         self.status
             .device
             .as_ref()
-            .and_then(|source| self.settings.video_orientation_by_source.get(&source.name))
-            .copied()
+            .map(|source| self.settings.orientation(&source.name))
             .unwrap_or_default()
     }
 
@@ -310,9 +308,9 @@ impl Ui {
 
     pub fn save_window_size(&mut self) {
         if let Some(size) = self.window_size
-            && self.settings.window_size != Some(size)
+            && self.settings.window_size() != Some(size)
         {
-            self.settings.window_size = Some(size);
+            self.settings.set_window_size(size);
             self.save_settings();
         }
     }
@@ -331,7 +329,7 @@ impl Ui {
     /// header above it.
     fn immersive(&self, fullscreen: bool) -> bool {
         match self.shell {
-            Shell::Custom => self.settings.window_layout == Layout::Immersive || fullscreen,
+            Shell::Custom => self.settings.window_layout() == Layout::Immersive || fullscreen,
             Shell::Native => fullscreen,
             Shell::Mobile => true,
         }
@@ -362,7 +360,7 @@ impl Ui {
     pub fn visible(&self, window: &Window) -> bool {
         !self.immersive(window.fullscreen().is_some())
             || self.status_message.is_some()
-            || self.settings.stats_visible
+            || self.settings.stats_visible()
             || self.shown > 0.0
             || self.awake()
     }
@@ -383,7 +381,7 @@ impl Ui {
         mode: Mode,
     ) -> Option<Geometry> {
         Geometry::new(
-            self.settings.video_scale_mode,
+            self.settings.video_scale_mode(),
             video_area(top, screen),
             self.orientation().size([mode.width, mode.height]),
         )
@@ -651,16 +649,19 @@ impl Ui {
                 painter.rect_filled(text.expand2(vec2(14.0, 10.0)), 12, SURFACE);
             }
             painter.galley(text.min, galley, TEXT);
-        } else if self.settings.stats_visible
+        } else if self.settings.stats_visible()
             && let Some(mode) = mode
             && let Some(toggled) =
                 readout(&ctx, top, mode, stats, &audio.readings(), &self.settings)
         {
-            let open = match toggled {
-                Breakdown::Latency => &mut self.settings.stats_latency_expanded,
-                Breakdown::Audio => &mut self.settings.stats_audio_expanded,
-            };
-            *open = !*open;
+            match toggled {
+                Breakdown::Latency => self
+                    .settings
+                    .set_stats_latency_expanded(!self.settings.stats_latency_expanded()),
+                Breakdown::Audio => self
+                    .settings
+                    .set_stats_audio_expanded(!self.settings.stats_audio_expanded()),
+            }
             self.save_settings();
         }
         self.settings_error(&ctx, top);
@@ -894,7 +895,7 @@ impl Ui {
                             self.copy_button(ui, video);
                             ui.add_space(8.0);
                             if custom && icon_button(ui, icon::MONITOR_PLAY, false).clicked() {
-                                self.settings.window_layout = Layout::Immersive;
+                                self.settings.set_window_layout(Layout::Immersive);
                                 self.save_settings();
                             }
                             if icon_button(ui, icon::CORNERS_OUT, false).clicked() {
@@ -1074,10 +1075,8 @@ impl Ui {
                         match self.shell {
                             Shell::Custom => {
                                 if icon_button(ui, icon::APP_WINDOW, false).clicked() {
-                                    if self.settings.window_layout != Layout::Framed {
-                                        self.settings.window_layout = Layout::Framed;
-                                        self.save_settings();
-                                    }
+                                    self.settings.set_window_layout(Layout::Framed);
+                                    self.save_settings();
                                     platform::set_fullscreen(window, false);
                                 }
                                 let fullscreen = window.fullscreen().is_some();
@@ -1214,8 +1213,9 @@ impl Ui {
                 if !current {
                     let _ = self.commands.send(Command::Device(source.clone()));
                 }
-                if self.settings.preferred_capture_source.as_deref() != Some(&source.name) {
-                    self.settings.preferred_capture_source = Some(source.name.clone());
+                if self.settings.preferred_capture_source() != Some(&source.name) {
+                    self.settings
+                        .set_preferred_capture_source(source.name.clone());
                     self.save_settings();
                 }
             }
@@ -1223,23 +1223,25 @@ impl Ui {
     }
 
     fn options(&mut self, ui: &mut egui::Ui, audio: &Audio) {
-        if switch(ui, self.settings.stats_visible, "Show Stats") {
-            self.settings.stats_visible = !self.settings.stats_visible;
+        if switch(ui, self.settings.stats_visible(), "Show Stats") {
+            self.settings
+                .set_stats_visible(!self.settings.stats_visible());
             self.save_settings();
         }
-        if switch(ui, self.settings.keep_screen_awake, "Keep Screen Awake") {
-            self.settings.keep_screen_awake = !self.settings.keep_screen_awake;
+        if switch(ui, self.settings.keep_screen_awake(), "Keep Screen Awake") {
+            self.settings
+                .set_keep_screen_awake(!self.settings.keep_screen_awake());
             self.save_settings();
             self.update_inhibition();
         }
-        let mute = self.settings.audio_mute_playback_on_connect;
+        let mute = self.settings.audio_mute_playback_on_connect();
         if switch(ui, mute, "Mute Playback on Connect") {
-            self.settings.audio_mute_playback_on_connect = !mute;
+            self.settings.set_audio_mute_playback_on_connect(!mute);
             self.save_settings();
         }
-        let forced = self.settings.audio_software_controls_only;
+        let forced = self.settings.audio_software_controls_only();
         if switch(ui, forced, "Force Software Volume") {
-            self.settings.audio_software_controls_only = !forced;
+            self.settings.set_audio_software_controls_only(!forced);
             self.save_settings();
             audio.force_software(!forced);
         }
@@ -1255,12 +1257,12 @@ impl Ui {
         let mut volume = crate::audio::unit(
             readings
                 .level
-                .unwrap_or(self.settings.audio_software_volume),
+                .unwrap_or(self.settings.audio_software_volume()),
         );
         let mut muted = readings.muted_on_connect
             || readings
                 .input_muted
-                .unwrap_or(self.settings.audio_software_muted);
+                .unwrap_or(self.settings.audio_software_muted());
         let glyph = if unavailable {
             icon::SPEAKER_X
         } else if muted {
@@ -1295,7 +1297,7 @@ impl Ui {
                 if readings.level.is_some() {
                     audio.set_level(volume);
                 } else {
-                    self.settings.audio_software_volume = volume;
+                    self.settings.set_audio_software_volume(volume);
                 }
             }
             if clicked || slider.changed() {
@@ -1307,12 +1309,14 @@ impl Ui {
                     Some(input_muted) if input_muted != muted || gesture => {
                         audio.set_input_muted(muted)
                     }
-                    Some(_) => {}
-                    None => self.settings.audio_software_muted = muted,
+                    None if clicked || self.settings.audio_software_muted() != muted => {
+                        self.settings.set_audio_software_muted(muted);
+                    }
+                    _ => {}
                 }
                 audio.set_gain(
-                    self.settings.audio_software_volume,
-                    self.settings.audio_software_muted,
+                    self.settings.audio_software_volume(),
+                    self.settings.audio_software_muted(),
                 );
                 audio.listen(
                     readings.level.map(|_| volume),
@@ -1333,7 +1337,7 @@ impl Ui {
     /// one. The current scale names the zoom while the view is zoomed.
     fn scales(&mut self, ui: &mut egui::Ui, geometry: Option<Geometry>, tray: Option<f32>) {
         let zoom = geometry.and_then(|geometry| geometry.zoom_label(self.view));
-        let current = self.settings.video_scale_mode;
+        let current = self.settings.video_scale_mode();
         let labels = Scale::ALL.map(|scale| match &zoom {
             Some(zoom) if scale == current => zoom.as_str(),
             _ => scale.name(),
@@ -1352,11 +1356,11 @@ impl Ui {
                 picked
             }
         };
-        if let Some(scale) = picked.map(|index| Scale::ALL[index])
-            && scale != current
-        {
-            self.settings.video_scale_mode = scale;
-            self.view = View::default();
+        if let Some(scale) = picked.map(|index| Scale::ALL[index]) {
+            self.settings.set_video_scale_mode(scale);
+            if scale != current {
+                self.view = View::default();
+            }
             self.save_settings();
         }
     }
@@ -1377,10 +1381,12 @@ impl Ui {
     fn orientations(&mut self, ui: &mut egui::Ui, width: f32) {
         let current = self.orientation();
         let mut orientation = current;
+        let mut horizontal = current.flip_horizontal();
+        let mut vertical = current.flip_vertical();
         ui.add_enabled_ui(self.status.device.is_some(), |ui| {
             let flips = [
-                ("Flip Horizontal", &mut orientation.flip_horizontal),
-                ("Flip Vertical", &mut orientation.flip_vertical),
+                ("Flip Horizontal", &mut horizontal),
+                ("Flip Vertical", &mut vertical),
             ];
             let gap = ui.spacing().item_spacing.x;
             let flip_width = flips
@@ -1391,10 +1397,10 @@ impl Ui {
             let rotations = Rotation::ALL.map(Rotation::label);
             let selected = Rotation::ALL
                 .iter()
-                .position(|&rotation| rotation == orientation.rotation);
+                .position(|&rotation| rotation == orientation.rotation());
             if let Some(index) = segments(ui, &rotations, selected, width) {
                 close_menu(ui);
-                orientation.rotation = Rotation::ALL[index];
+                orientation.set_rotation(Rotation::ALL[index]);
             }
             ui.horizontal(|ui| {
                 ui.visuals_mut().widgets.inactive.weak_bg_fill = INSET;
@@ -1410,19 +1416,23 @@ impl Ui {
                 }
             });
         });
+        if horizontal != current.flip_horizontal() {
+            orientation.set_flip_horizontal(horizontal);
+        }
+        if vertical != current.flip_vertical() {
+            orientation.set_flip_vertical(vertical);
+        }
         if orientation != current
             && let Some(source) = &self.status.device
         {
-            self.view = View::default();
-            if orientation == Orientation::default() {
-                self.settings
-                    .video_orientation_by_source
-                    .remove(&source.name);
-            } else {
-                self.settings
-                    .video_orientation_by_source
-                    .insert(source.name.clone(), orientation);
+            if orientation.rotation() != current.rotation()
+                || horizontal != current.flip_horizontal()
+                || vertical != current.flip_vertical()
+            {
+                self.view = View::default();
             }
+            self.settings
+                .set_orientation(source.name.clone(), orientation);
             self.save_settings();
         }
     }
@@ -1535,13 +1545,9 @@ impl Ui {
                             continue;
                         }
                         close_menu(ui);
-                        if current != Some(mode)
-                            && let Some(source) = &self.status.device
-                        {
+                        if let Some(source) = &self.status.device {
                             let _ = self.commands.send(Command::Mode(source.clone(), mode));
-                            self.settings
-                                .capture_mode_by_source
-                                .insert(source.name.clone(), mode);
+                            self.settings.set_capture_mode(source.name.clone(), mode);
                             self.save_settings();
                         }
                     }
@@ -2046,7 +2052,7 @@ fn readout(
     audio: &Readings,
     settings: &Settings,
 ) -> Option<Breakdown> {
-    let forced = settings.audio_software_controls_only;
+    let forced = settings.audio_software_controls_only();
     // Figures from a source that stopped sending frames show as placeholders.
     let fresh = stats
         .last_present
@@ -2141,7 +2147,7 @@ fn readout(
                     }
                 });
                 for (name, indent, spread) in rows {
-                    if indent > 0.0 && !settings.stats_latency_expanded {
+                    if indent > 0.0 && !settings.stats_latency_expanded() {
                         continue;
                     }
                     ui.horizontal(|ui| {
@@ -2203,7 +2209,7 @@ fn readout(
                     ];
                     for (name, kind) in controls
                         .into_iter()
-                        .filter(|_| settings.stats_audio_expanded)
+                        .filter(|_| settings.stats_audio_expanded())
                     {
                         ui.horizontal(|ui| {
                             ui.add_space(INDENT);
@@ -2247,7 +2253,7 @@ fn readout(
         ctx,
         "breakdown",
         toggle,
-        settings.stats_latency_expanded,
+        settings.stats_latency_expanded(),
         layer,
     );
     let audio = audio_toggle.is_some_and(|rect| {
@@ -2255,7 +2261,7 @@ fn readout(
             ctx,
             "audio_breakdown",
             rect,
-            settings.stats_audio_expanded,
+            settings.stats_audio_expanded(),
             layer,
         )
     });
@@ -3172,11 +3178,68 @@ mod tests {
     }
 
     #[test]
+    fn choosing_zero_rotation_saves_the_preference_without_resetting_zoom() {
+        let (mut ui, _sent) = ui_with_sources();
+        let (save, saved) = mpsc::channel();
+        ui.save = save;
+        let geometry = Geometry::new(Scale::Fit, [640, 360], [1920, 1080]).unwrap();
+        geometry.zoom(&mut ui.view, 1.0, geometry.center());
+        let zoomed = ui.view;
+        let ctx = egui::Context::default();
+        type_keys(&ctx, &[egui::Key::Tab, egui::Key::Enter], |root| {
+            ui.orientations(root, 300.0);
+        });
+        let mut expected = Settings::default();
+        let mut orientation = Orientation::default();
+        orientation.set_rotation(Rotation::Deg0);
+        expected.set_orientation("First".into(), orientation);
+        assert_eq!(saved.try_recv().unwrap(), expected);
+        assert_eq!(ui.view, zoomed);
+    }
+
+    #[test]
+    fn dragging_back_to_full_volume_saves_only_the_volume_on_release() {
+        let (save, saved) = mpsc::channel();
+        let mut ui = test_ui();
+        ui.save = save;
+        let audio = Audio::new(1.0, false, false).unwrap();
+        let ctx = egui::Context::default();
+        let mut pass = |events| {
+            let mut area = Rect::NOTHING;
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    area = root
+                        .horizontal(|root| ui.audio_controls(root, &audio, VOLUME_WIDTH, false))
+                        .response
+                        .rect;
+                },
+            )
+            .drop_without_applying_deltas();
+            (area, ui.settings.audio_software_volume())
+        };
+        let area = pass(vec![]).0;
+        let lower = area.center();
+        let full = area.right_center();
+        assert!(pass(vec![Event::PointerMoved(lower), press(lower, true)]).1 < 1.0);
+        pass(vec![Event::PointerMoved(full)]);
+        assert!(saved.try_recv().is_err());
+        pass(vec![press(full, false)]);
+        let mut expected = Settings::default();
+        expected.set_audio_software_volume(1.0);
+        assert_eq!(saved.try_recv().unwrap(), expected);
+        assert!(saved.try_recv().is_err());
+    }
+
+    #[test]
     fn the_keyboard_mutes_and_saves_the_volume() {
         let (save, saved) = mpsc::channel();
         let mut ui = test_ui();
         ui.save = save;
-        ui.settings.audio_software_volume = 0.5;
+        ui.settings.set_audio_software_volume(0.5);
         let audio = Audio::new(0.5, false, false).unwrap();
         let ctx = egui::Context::default();
         let mut type_keys = |keys: &[_]| {
@@ -3185,11 +3248,11 @@ mod tests {
             });
         };
         type_keys(&[egui::Key::Tab, egui::Key::Space]);
-        assert!(saved.try_recv().unwrap().audio_software_muted);
+        assert!(saved.try_recv().unwrap().audio_software_muted());
         type_keys(&[egui::Key::Tab, egui::Key::ArrowRight]);
         let settings = saved.try_recv().unwrap();
-        assert!(!settings.audio_software_muted);
-        assert!(settings.audio_software_volume > 0.5);
+        assert!(!settings.audio_software_muted());
+        assert!(settings.audio_software_volume() > 0.5);
     }
 
     #[test]
